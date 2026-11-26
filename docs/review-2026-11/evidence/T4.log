@@ -1,0 +1,58 @@
+﻿
+== T4 all built-in presets (RNNoise on, block 480). userF0: male=measured, zh=measured
+  calibrated userF0: synthMale=124.6 Hz  ttsZh=192.3 Hz
+  preset         input      RTF%  peakdB   inRMS  outRMS   nonFin  outF0med
+  original       male       1.65    -7.3   -22.2   -22.4        0     123.4
+  original       zhTTS      1.45    -8.8   -31.7   -31.9        0     207.6
+  m2f_natural    male       1.67    -7.1   -22.2   -22.4        0     201.6  (target 205)
+  m2f_natural    zhTTS      1.46    -8.0   -31.7   -31.8        0     221.1  (target 205)
+  m2f_sweet      male       2.68    -7.4   -22.2   -22.4        0     242.5  (target 245)
+  m2f_sweet      zhTTS      1.63    -8.2   -31.7   -31.8        0     267.6  (target 245)
+  m2f_mature     male       2.00    -6.1   -22.2   -22.4        0     178.5  (target 180)
+  m2f_mature     zhTTS      1.92    -7.0   -31.7   -31.8        0     192.6  (target 180)
+  f2m_natural    male       2.23    -8.0   -22.2   -22.3        0     116.9  (target 118)
+  f2m_natural    zhTTS      1.85    -6.9   -31.7   -31.9        0     124.8  (target 118)
+  f2m_deep       male       2.12    -6.6   -22.2   -22.4        0      87.7  (target 88)
+  f2m_deep       zhTTS      1.81    -7.0   -31.7   -32.0        0      92.9  (target 88)
+  uncle          male       2.11    -7.0   -22.2   -22.4        0      97.4  (target 98)
+  uncle          zhTTS      1.82    -6.1   -31.7   -31.9        0     105.4  (target 98)
+  young_man      male       2.36    -7.6   -22.2   -22.4        0     143.4  (target 145)
+  young_man      zhTTS      2.01    -6.5   -31.7   -31.9        0     163.4  (target 145)
+  robot          male       2.35    -3.4   -22.2   -22.5        0     104.4
+  robot          zhTTS      2.10    -3.9   -31.7   -31.7        0     104.2
+  alien          male       2.63    -4.2   -22.2   -22.4        0     165.1
+  alien          zhTTS      2.02    -8.4   -31.7   -31.8        0     274.7
+  monster        male       2.24    -8.2   -22.2   -22.2        0      69.8
+  monster        zhTTS      1.92   -11.8   -31.7   -32.0        0     111.6
+  demon          male       2.52    -5.9   -22.2   -22.3        0      82.9
+  demon          zhTTS      2.06    -7.2   -31.7   -31.9        0     120.4
+  ghost          male       2.47    -6.1   -22.2   -22.0        0     146.6
+  ghost          zhTTS      2.00    -8.9   -31.7   -31.3        0     269.2
+  chipmunk       male       2.33    -7.2   -22.2   -22.4        0     246.1
+  chipmunk       zhTTS      1.94    -9.7   -31.7   -31.7        0     389.4
+  giant          male       2.30    -6.2   -22.2   -22.3        0      62.2
+  giant          zhTTS      2.00    -7.5   -31.7   -31.8        0     103.4
+  telephone      male       2.12    -4.3   -22.2   -22.6        0     124.4
+  telephone      zhTTS      1.97    -9.5   -31.7   -32.1        0     216.8
+  walkie         male       2.12    -2.2   -22.2   -21.2        0     123.9
+  walkie         zhTTS      1.93   -11.7   -31.7   -31.9        0     215.5
+  megaphone      male       2.07    -2.9   -22.2   -20.9        0     123.9
+  megaphone      zhTTS      1.79   -12.6   -31.7   -31.9        0     234.2
+  radio_dj       male       1.94    -5.6   -22.2   -22.4        0     116.8
+  radio_dj       zhTTS      1.63    -9.5   -31.7   -32.2        0     195.7
+  game8bit       male       1.83    -6.1   -22.2   -22.3        0     146.1
+  game8bit       zhTTS      1.65    -7.7   -31.7   -31.8        0     252.8
+  underwater     male       2.10    -7.1   -22.2   -22.5        0     123.8
+  underwater     zhTTS      1.84   -12.7   -31.7   -33.2        0     210.9
+  cave           male       1.92    -7.3   -22.2   -22.1        0     122.1
+  cave           zhTTS      1.95   -10.4   -31.7   -31.4        0     230.3
+  hall           male       1.95    -7.2   -22.2   -22.3        0     123.4
+  hall           zhTTS      1.84    -9.5   -31.7   -31.8        0     219.5
+  autotune_hard  male       2.16    -7.1   -22.2   -22.4        0     123.6
+  autotune_hard  zhTTS      1.94    -8.8   -31.7   -31.9        0     209.5
+  autotune_soft  male       2.16    -7.2   -22.2   -22.4        0     123.4
+  autotune_soft  zhTTS      1.84    -9.0   -31.7   -31.9        0     210.2
+  harmony        male       2.06    -4.9   -22.2   -22.4        0      64.5
+  harmony        zhTTS      1.67    -9.2   -31.7   -31.8        0     136.7
+
+DONE

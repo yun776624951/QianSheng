@@ -1,0 +1,8 @@
+﻿
+== T3 voice measurement (calibration) accuracy
+  synthMale: truth median 124.1 Hz -> measured 124.6 Hz (p10 109 p90 142 conf 0.99 valid 1)
+  synthMale via laptop-mic sim (HP 300 Hz): measured 124.8 Hz (conf 0.98)
+  ttsZh: independent NACF median 208.2 Hz -> measured 192.3 Hz (p10 136 p90 276 conf 0.74)
+  ttsEn: independent NACF median 179.7 Hz -> measured 179.9 Hz (p10 151 p90 220 conf 0.99)
+
+DONE

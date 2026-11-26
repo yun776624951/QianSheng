@@ -1,0 +1,6 @@
+﻿
+== T6 one-parameter-at-a-time extreme values (what an imported preset file could contain)
+  59 params x 12 values = 708 runs; non-finite/slow output in 21 runs; still broken after restoring sane params: 21
+  offending: inputGainDb=10000; inputGainDb=1e+06; inputGainDb=1e+30; eqLowDb=-1e+06; eqLowDb=10000; eqLowDb=1e+06; eqLowDb=1e+30; eqLowDb=-1e+30; eqMidDb=-1e+06; eqMidDb=10000; eqMidDb=1e+06; eqMidDb=1e+30; eqMidDb=-1e+30; eqHighDb=-1e+06; eqHighDb=10000; eqHighDb=1e+06; eqHighDb=1e+30; eqHighDb=-1e+30; outputGainDb=10000; outputGainDb=1e+06; outputGainDb=1e+30; 
+
+DONE

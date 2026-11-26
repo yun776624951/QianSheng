@@ -1,0 +1,23 @@
+﻿
+== T5 block-size invariance (preset m2f_natural, RNNoise on); SNR vs block 480 reference
+  block   32: latency 2261 smp, nonFinite 0, SNR vs ref 15.2 dB, RTF 1.77%
+  block   64: latency 2261 smp, nonFinite 0, SNR vs ref 15.3 dB, RTF 1.74%
+  block  128: latency 2261 smp, nonFinite 0, SNR vs ref 15.3 dB, RTF 1.75%
+  block  240: latency 2261 smp, nonFinite 0, SNR vs ref 15.3 dB, RTF 1.76%
+  block  256: latency 2261 smp, nonFinite 0, SNR vs ref 15.3 dB, RTF 1.73%
+  block  333: latency 2261 smp, nonFinite 0, SNR vs ref 15.3 dB, RTF 1.74%
+  block  512: latency 2261 smp, nonFinite 0, SNR vs ref 15.3 dB, RTF 1.76%
+  block  960: latency 1781 smp, nonFinite 0, SNR vs ref 46.3 dB, RTF 1.75%
+  block 1000: latency 2261 smp, nonFinite 0, SNR vs ref 15.3 dB, RTF 1.75%
+  block 1024: latency 2261 smp, nonFinite 0, SNR vs ref 15.3 dB, RTF 1.73%
+  block 2048: latency 2261 smp, nonFinite 0, SNR vs ref 15.3 dB, RTF 1.91%
+  block 4096: latency 2261 smp, nonFinite 0, SNR vs ref 15.3 dB, RTF 1.93%
+  deterministic +7 st, block   32: latency 1301 smp, SNR vs block-480 output 64.7 dB
+  deterministic +7 st, block  100: latency 1301 smp, SNR vs block-480 output 65.6 dB
+  deterministic +7 st, block  256: latency 1301 smp, SNR vs block-480 output 66.9 dB
+  deterministic +7 st, block  333: latency 1301 smp, SNR vs block-480 output 67.4 dB
+  deterministic +7 st, block 1000: latency 1301 smp, SNR vs block-480 output 68.1 dB
+  deterministic +7 st, block 4096: latency 1301 smp, SNR vs block-480 output 71.9 dB
+  declared 480 but fed 256 (denoiseMix 0.5): residual lag vs reported latency = 338 smp, SNR vs ref (unaligned) -1.6 dB
+
+DONE

@@ -1,0 +1,29 @@
+﻿
+== T2 pitch accuracy vs. ground truth (synthetic male ~120 Hz, independent NACF estimator, 50-cent tolerance)
+  lowLat=0 formant=1.00 shift=-12.0 st: frames=469 median err=  +0.5 c  within50c= 99.6%  octave errs= 0.0%  unvoiced out= 0.4%
+  lowLat=0 formant=1.00 shift= -7.0 st: frames=469 median err=  +2.7 c  within50c=100.0%  octave errs= 0.0%  unvoiced out= 0.0%
+  lowLat=0 formant=1.00 shift= -4.0 st: frames=469 median err=  +1.1 c  within50c=100.0%  octave errs= 0.0%  unvoiced out= 0.0%
+  lowLat=0 formant=1.00 shift= +4.0 st: frames=469 median err=  +1.9 c  within50c=100.0%  octave errs= 0.0%  unvoiced out= 0.0%
+  lowLat=0 formant=1.00 shift= +7.0 st: frames=469 median err=  +1.5 c  within50c=100.0%  octave errs= 0.0%  unvoiced out= 0.0%
+  lowLat=0 formant=1.00 shift=+12.0 st: frames=469 median err=  +1.8 c  within50c=100.0%  octave errs= 0.0%  unvoiced out= 0.0%
+  lowLat=0 formant=1.17 shift=-12.0 st: frames=469 median err=  +0.5 c  within50c= 99.6%  octave errs= 0.0%  unvoiced out= 0.4%
+  lowLat=0 formant=1.17 shift= -7.0 st: frames=469 median err=  +2.4 c  within50c=100.0%  octave errs= 0.0%  unvoiced out= 0.0%
+  lowLat=0 formant=1.17 shift= -4.0 st: frames=469 median err=  +1.1 c  within50c=100.0%  octave errs= 0.0%  unvoiced out= 0.0%
+  lowLat=0 formant=1.17 shift= +4.0 st: frames=469 median err=  +2.0 c  within50c=100.0%  octave errs= 0.0%  unvoiced out= 0.0%
+  lowLat=0 formant=1.17 shift= +7.0 st: frames=469 median err=  +2.1 c  within50c=100.0%  octave errs= 0.0%  unvoiced out= 0.0%
+  lowLat=0 formant=1.17 shift=+12.0 st: frames=469 median err=  +1.4 c  within50c=100.0%  octave errs= 0.0%  unvoiced out= 0.0%
+  lowLat=1 formant=1.00 shift=-12.0 st: frames=469 median err=  +0.4 c  within50c= 99.6%  octave errs= 0.0%  unvoiced out= 0.4%
+  lowLat=1 formant=1.00 shift= -7.0 st: frames=469 median err=  +2.4 c  within50c=100.0%  octave errs= 0.0%  unvoiced out= 0.0%
+  lowLat=1 formant=1.00 shift= -4.0 st: frames=469 median err=  +1.2 c  within50c=100.0%  octave errs= 0.0%  unvoiced out= 0.0%
+  lowLat=1 formant=1.00 shift= +4.0 st: frames=469 median err=  +2.0 c  within50c=100.0%  octave errs= 0.0%  unvoiced out= 0.0%
+  lowLat=1 formant=1.00 shift= +7.0 st: frames=469 median err=  +1.7 c  within50c=100.0%  octave errs= 0.0%  unvoiced out= 0.0%
+  lowLat=1 formant=1.00 shift=+12.0 st: frames=469 median err=  +3.7 c  within50c=100.0%  octave errs= 0.0%  unvoiced out= 0.0%
+  lowLat=1 formant=1.17 shift=-12.0 st: frames=469 median err=  +0.4 c  within50c= 99.6%  octave errs= 0.0%  unvoiced out= 0.4%
+  lowLat=1 formant=1.17 shift= -7.0 st: frames=469 median err=  +2.3 c  within50c=100.0%  octave errs= 0.0%  unvoiced out= 0.0%
+  lowLat=1 formant=1.17 shift= -4.0 st: frames=469 median err=  +1.1 c  within50c=100.0%  octave errs= 0.0%  unvoiced out= 0.0%
+  lowLat=1 formant=1.17 shift= +4.0 st: frames=469 median err=  +2.0 c  within50c=100.0%  octave errs= 0.0%  unvoiced out= 0.0%
+  lowLat=1 formant=1.17 shift= +7.0 st: frames=469 median err=  +2.0 c  within50c=100.0%  octave errs= 0.0%  unvoiced out= 0.0%
+  lowLat=1 formant=1.17 shift=+12.0 st: frames=469 median err=  +2.9 c  within50c=100.0%  octave errs= 0.0%  unvoiced out= 0.0%
+  laptop-mic sim (HP 300 Hz) +7 st: within50c=94.2% octave errs=5.8% median err=+2.9 c
+
+DONE

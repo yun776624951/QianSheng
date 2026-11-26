@@ -1,0 +1,10 @@
+﻿
+== T8 jitter buffer over a long session (DriftReader simulation, 2 h, one 30 ms scheduling hiccup every 4 min)
+  t=  0 min target=624 smp (13.0 ms)
+  t= 30 min target=912 smp (19.0 ms) underruns=6
+  t= 60 min target=1248 smp (26.0 ms) underruns=13
+  t= 90 min target=1536 smp (32.0 ms) underruns=19
+  t=120 min target=1632 smp (34.0 ms) underruns=21
+  after 29 hiccups: target=1632 smp (34.0 ms), underruns=21, skips=0 -> jitter buffer never shrinks (+21.0 ms latency kept)
+
+DONE

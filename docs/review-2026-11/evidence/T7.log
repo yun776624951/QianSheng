@@ -1,0 +1,17 @@
+﻿
+== T7 settings / preset JSON robustness (the app has no try/catch around these)
+  import preset {"params":{}, "name": 5}                             -> THROWS ([json.exception.type_error.302] type must be string, but is number) => app terminates
+  import preset {"params":{}, "id": 7}                               -> THROWS ([json.exception.type_error.302] type must be string, but is number) => app terminates
+  import preset {"params":{"pitch":"high"}}                          -> ok
+  import preset {"params":[]}                                        -> ok
+  import preset [1,2,3]                                              -> rejected
+  import preset {"params":{"crushDown": 1e30, "distDriveDb": 1e30}}  -> ok
+  QianSheng.json {"language": 1}                              -> THROWS ([json.exception.type_error.302] type must be string, but is number) => app crashes at every start
+  QianSheng.json {"audio": 5}                                 -> THROWS ([json.exception.type_error.306] cannot use value() with number) => app crashes at every start
+  QianSheng.json {"hotkeys":[{"vk":"A","mods":0}]}            -> THROWS ([json.exception.type_error.302] type must be number, but is string) => app crashes at every start
+  QianSheng.json {"sounds":[{"volume":"loud"}]}               -> THROWS ([json.exception.type_error.302] type must be number, but is string) => app crashes at every start
+  QianSheng.json {"calibration": {"f0": "x"}}                 -> THROWS ([json.exception.type_error.302] type must be number, but is string) => app crashes at every start
+  QianSheng.json {"windowW": 1e300}                           -> loaded=1 (windowW=-2147483648)
+  QianSheng.json {"favorites":[1,2]}                          -> loaded=1 (windowW=0)
+
+DONE

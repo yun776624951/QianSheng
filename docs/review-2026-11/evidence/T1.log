@@ -1,0 +1,9 @@
+﻿
+== T1 identity transparency + latency (all processing neutral, RNNoise off)
+  synthMale  lowLatency=0  reported latency=1301 smp (27.1 ms)  residual lag=0 smp  SNR=42.1 dB
+  ttsZh      lowLatency=0  reported latency=1301 smp (27.1 ms)  residual lag=0 smp  SNR=20.2 dB
+  synthMale  lowLatency=1  reported latency=891 smp (18.6 ms)  residual lag=0 smp  SNR=19.8 dB
+  ttsZh      lowLatency=1  reported latency=891 smp (18.6 ms)  residual lag=0 smp  SNR=18.1 dB
+  with RNNoise on: reported engine latency=1781 smp (37.1 ms)
+
+DONE
