@@ -31,6 +31,9 @@ struct SoundSlotCfg {
 
 constexpr int kConfigVersion = 2;
 
+// What loadSettings() found. Not persisted.
+enum class ConfigLoadStatus : int { Ok = 0, Missing, RestoredFromBackup, ResetCorrupt };
+
 struct AppSettings {
     int configVersion = kConfigVersion;  // version of the file that was loaded
     std::string language = "zh";
@@ -58,14 +61,25 @@ struct AppSettings {
     bool firstRunDone = false;
     bool closeToTray = true;
     bool trayHintShown = false;
+    bool diagAutoClean = true;  // delete diagnostics recordings older than 30 days
     int windowW = 0, windowH = 0;
+
+    // ---- load outcome (not persisted)
+    ConfigLoadStatus loadStatus = ConfigLoadStatus::Missing;
+    std::string quarantinedPath;  // where an unreadable settings file was moved to
 
     void setDefaults();
 };
 
 std::string settingsPath();
-bool loadSettings(AppSettings& s);   // false = no file / unreadable (defaults kept)
+// Never throws. A file that cannot be parsed is moved aside (QianSheng.json.corrupt-<time>) and
+// QianSheng.json.bak is tried; s.loadStatus tells the caller what happened.
+bool loadSettings(AppSettings& s);   // false = defaults are in use
+// Keeps the previous file as QianSheng.json.bak and preserves top-level keys it does not know.
 bool saveSettings(const AppSettings& s);
+
+// `base` if no built-in or user preset uses it, else base_2, base_3, ...
+std::string makeUniquePresetId(const std::vector<Preset>& userPresets, const std::string& base);
 
 // Voice/effect fields come from a preset; environment fields (input gain, noise
 // handling, output gain) stay as the user set them.

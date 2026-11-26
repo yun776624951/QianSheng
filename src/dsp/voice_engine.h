@@ -23,6 +23,7 @@ struct EngineMeters {
     bool voiced = false;
     float gainReductionDb = 0.0f;
     float autoLevelDb = 0.0f;
+    unsigned nonFiniteResets = 0;  // chunks where a NaN/Inf was caught and the chain was reset
 };
 
 struct CalibrationResult {
@@ -65,6 +66,7 @@ public:
 private:
     void applyShifterParams();
     float effectiveSemitones() const;
+    void resetAfterNonFinite();
 
     VoiceParams p_;
     bool lowLatency_ = false, denoiseActive_ = true;

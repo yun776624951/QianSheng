@@ -6,6 +6,7 @@
 #include "config.h"
 #include "diagnostics.h"
 #include "hotkeys.h"
+#include "version.h"  // generated from src/app/version.h.in
 
 struct ImFont;
 
@@ -14,13 +15,15 @@ namespace qs {
 extern bool gZh;
 inline const char* TR(const char* zh, const char* en) { return gZh ? zh : en; }
 
-constexpr const char* kAppVersion = "1.0.1";
+constexpr const char* kAppVersion = QS_VERSION_STRING;
 
 // Tray menu / window commands
 enum TrayCmd : int { kTrayShow = 1, kTrayToggleVoice, kTrayToggleMute, kTrayExit };
 
 class App {
 public:
+    // Reads QianSheng.json once (main_win needs size + language before the window exists).
+    void loadSettingsOnce();
     bool init(void* hwnd, float dpiScale, bool fontHasCjk);
     void shutdown();
     void frame();             // builds the ImGui UI for one frame
@@ -79,6 +82,7 @@ private:
     // ui pieces
     void setupStyle();
     void drawTopBar();
+    void drawConfigNotice();
     void drawPresetPanel();
     void drawVoiceTab();
     void drawEffectsTab();
@@ -123,11 +127,13 @@ private:
     int wizStep_ = 0;
     bool calibPopup_ = false;
     bool calibDone_ = false;
+    uint32_t calibGen_ = 0;  // the measurement this popup started
     CalibrationResult lastCal_;
     Hotkey* capTarget_ = nullptr;
     char nameBuf_[64] = {0};
-    bool savePresetPopup_ = false;
-    std::string renameId_;
+    std::string pendingDeleteId_;  // user preset waiting for delete confirmation
+    bool settingsLoaded_ = false;
+    bool configNoticeDismissed_ = false;
     float meterIn_ = -120.0f, meterOut_ = -120.0f;
     double gateMeasureUntil_ = 0.0;
     float gateMeasureMax_ = -120.0f;

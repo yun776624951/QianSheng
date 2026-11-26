@@ -2,6 +2,7 @@
 // Uses miniaudio (WASAPI shared mode on Windows). Everything public is called from
 // the UI thread; the audio callbacks only touch lock-free state (plus try_lock).
 #pragma once
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -37,6 +38,9 @@ struct DiagCapture {
 
 struct AudioConfig {
     std::string input, output, monitor;  // device names, "" = follow the Windows default device
+    // false = do not open a main output at all (no virtual cable installed: the changed voice
+    // must not go to the loudspeakers; the monitor is the only way to preview it)
+    bool mainOutputEnabled = true;
     bool monitorOn = false;
     float monitorVolume = 0.8f;
     bool lowLatency = false;
@@ -50,6 +54,7 @@ struct MeterSnapshot {
     float cpu = 0.0f;           // fraction of the real-time budget used by the audio callback
     float latencyMs = 0.0f;     // estimated microphone-to-output latency
     float engineLatencyMs = 0.0f;
+    float jitterMs = 0.0f;      // current size of the adaptive jitter buffer
     unsigned underruns = 0;
     bool running = false;
     float silentSeconds = 0.0f; // capture delivered pure digital silence for this long
@@ -82,6 +87,8 @@ public:
     bool start(const AudioConfig& cfg, std::string& error);
     void stop();
     bool running() const;
+    bool mainOutputOpen() const;   // false when started without a main output
+    bool monitorFailed() const;    // the monitor was requested but its device could not be opened/started
     const AudioConfig& config() const;
     std::string backendName() const;
 
@@ -94,11 +101,14 @@ public:
     void setMonitorVolume(float v);
     Soundboard& soundboard();
 
-    void startCalibration(float voicedSeconds);
+    // Voice measurement. start returns a generation; only that generation's result is ever
+    // reported back (see calibration_channel.h).
+    uint32_t startCalibration(float voicedSeconds);
     void cancelCalibration();
+    bool calibrationPending(uint32_t gen) const;
+    bool calibrationResult(uint32_t gen, CalibrationResult& out) const;
     float calibrationProgress() const;
-    bool calibrating() const;
-    CalibrationResult calibrationResult() const;
+    bool calibrating() const;  // the audio thread is measuring right now (display only)
 
     MeterSnapshot meters() const;
     // Copies up to maxN recent pitch values (10 ms each, oldest first). Returns count.

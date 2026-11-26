@@ -119,6 +119,68 @@ bool makeDirectory(const std::string& p) {
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+bool renameFile(const std::string& from, const std::string& to) {
+    return MoveFileExW(utf8ToWide(from).c_str(), utf8ToWide(to).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+}
+
+bool copyFile(const std::string& from, const std::string& to) {
+    return CopyFileW(utf8ToWide(from).c_str(), utf8ToWide(to).c_str(), FALSE) != 0;
+}
+
+std::vector<std::string> listSubdirectories(const std::string& dir) {
+    std::vector<std::string> out;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((utf8ToWide(dir) + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        const std::wstring n = fd.cFileName;
+        if (n == L"." || n == L"..") continue;
+        out.push_back(wideToUtf8(n));
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return out;
+}
+
+static bool removeTreeW(const std::wstring& dir) {
+    const DWORD attr = GetFileAttributesW(dir.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) return true;
+    if (attr & FILE_ATTRIBUTE_REPARSE_POINT) return RemoveDirectoryW(dir.c_str()) != 0;  // the link, not its target
+    bool ok = true;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            const std::wstring n = fd.cFileName;
+            if (n == L"." || n == L"..") continue;
+            const std::wstring p = dir + L"\\" + n;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                ok = removeTreeW(p) && ok;
+            } else {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+                ok = DeleteFileW(p.c_str()) != 0 && ok;
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    return RemoveDirectoryW(dir.c_str()) != 0 && ok;
+}
+
+bool removeDirectoryTree(const std::string& dir) {
+    if (dir.size() < 4) return false;  // never a drive root
+    return removeTreeW(utf8ToWide(dir));
+}
+
+double ageSeconds(const std::string& path) {
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExW(utf8ToWide(path).c_str(), GetFileExInfoStandard, &a)) return -1.0;
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    const auto u64 = [](const FILETIME& f) { return ((unsigned long long)f.dwHighDateTime << 32) | f.dwLowDateTime; };
+    const unsigned long long t = u64(a.ftLastWriteTime), n = u64(now);
+    return n >= t ? (double)(n - t) / 1e7 : 0.0;
+}
+
 void openUrl(const std::string& url) { ShellExecuteW(nullptr, L"open", utf8ToWide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
 
 void openFolder(const std::string& p) { ShellExecuteW(nullptr, L"open", utf8ToWide(p).c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
@@ -222,6 +284,17 @@ bool makeDirectory(const std::string& p) {
     struct stat st;
     return ::mkdir(p.c_str(), 0755) == 0 || (::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode));
 }
+bool renameFile(const std::string& from, const std::string& to) { return std::rename(from.c_str(), to.c_str()) == 0; }
+bool copyFile(const std::string& from, const std::string& to) {
+    std::ifstream in(from, std::ios::binary);
+    if (!in) return false;
+    std::ofstream out(to, std::ios::binary | std::ios::trunc);
+    out << in.rdbuf();
+    return (bool)out;
+}
+std::vector<std::string> listSubdirectories(const std::string&) { return {}; }
+bool removeDirectoryTree(const std::string&) { return false; }
+double ageSeconds(const std::string&) { return -1.0; }
 void openUrl(const std::string&) {}
 void openFolder(const std::string&) {}
 bool pickAudioFile(void*, std::string&) { return false; }

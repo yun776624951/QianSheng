@@ -8,6 +8,7 @@
 #include <cstring>
 #include <mutex>
 #include "../../third_party/miniaudio.h"
+#include "calibration_channel.h"
 #include "channel_picker.h"
 #include "ring_buffer.h"
 
@@ -51,6 +52,7 @@ struct AudioEngine::Impl {
 
     ma_device cap{}, mainOut{}, mon{};
     bool capOk = false, mainOk = false, monOk = false;
+    bool monFailed = false;  // monitor requested but its device failed (UI thread only)
     std::atomic<bool> stopping{false};
     bool isRunning = false;
     AudioConfig cfg;
@@ -73,12 +75,7 @@ struct AudioEngine::Impl {
     float outGateGain = 1.0f;
     std::atomic<float> monVol{0.8f};
 
-    std::atomic<int> calCmd{0};
-    std::atomic<float> calSeconds{6.0f};
-    std::atomic<float> calProgress{0.0f};
-    std::atomic<bool> calRunning{false};
-    std::mutex calMtx;
-    CalibrationResult calRes;
+    CalibrationChannel cal;
 
     std::atomic<float> mIn{-120}, mOut{-120}, mInF0{0}, mOutF0{0}, mMed{0}, mVad{0}, mCpu{0}, mSilent{0};
     std::atomic<bool> mGate{false}, mVoiced{false}, mOpen{true};
@@ -153,9 +150,10 @@ void captureCallback(ma_device* dev, void*, const void* pInput, ma_uint32 frameC
     }
     const float uf = d->userF0.load();
     if (uf != d->appliedUserF0) { d->engine.setUserF0(uf); d->appliedUserF0 = uf; }
-    const int calCmd = d->calCmd.exchange(0);
-    if (calCmd == 1) { d->engine.startCalibration(d->calSeconds.load()); d->calRunning.store(true); }
-    if (calCmd == 2) { d->engine.cancelCalibration(); d->calRunning.store(false); }
+    d->cal.beginBlock(d->engine);
+    // While measuring the voice the monitor stays silent: from speakers it would leak back
+    // into the microphone and bias the measurement.
+    const bool measuring = d->cal.audioMeasuring(d->engine);
 
     bool allZero = true;
     ma_uint32 off = 0;
@@ -175,10 +173,8 @@ void captureCallback(ma_device* dev, void*, const void* pInput, ma_uint32 frameC
             d->outBuf[(size_t)i] *= g;
         }
         d->outGateGain = g;
-        d->ringMain.write(d->outBuf.data(), (size_t)n);
-        // While measuring the voice the monitor stays silent: from speakers it would leak back
-        // into the microphone and bias the measurement.
-        if (d->monOk) d->ringMon.write(d->calRunning.load(std::memory_order_relaxed) ? d->zeros.data() : d->outBuf.data(), (size_t)n);
+        if (d->mainOk) d->ringMain.write(d->outBuf.data(), (size_t)n);
+        if (d->monOk) d->ringMon.write(measuring ? d->zeros.data() : d->outBuf.data(), (size_t)n);
         if (d->diagActive.load(std::memory_order_acquire)) {
             const size_t room = d->diagCap - d->diagPos;
             const size_t k = std::min(room, (size_t)n);
@@ -237,16 +233,7 @@ void captureCallback(ma_device* dev, void*, const void* pInput, ma_uint32 frameC
         }
     }
 
-    if (d->calRunning.load()) {
-        d->calProgress.store(d->engine.calibrationProgress());
-        if (!d->engine.calibrating()) {
-            if (d->calMtx.try_lock()) {
-                d->calRes = d->engine.calibrationResult();
-                d->calMtx.unlock();
-                d->calRunning.store(false);
-            }
-        }
-    }
+    d->cal.endBlock(d->engine);
 
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     d->cpuAvg += 0.05 * (dt / std::max(1e-6, (double)blockSec) - d->cpuAvg);
@@ -395,6 +382,8 @@ std::string AudioEngine::formatReport() const {
 }
 
 bool AudioEngine::running() const { return d_->isRunning; }
+bool AudioEngine::mainOutputOpen() const { return d_->mainOk; }
+bool AudioEngine::monitorFailed() const { return d_->monFailed; }
 const AudioConfig& AudioEngine::config() const { return d_->cfg; }
 std::string AudioEngine::backendName() const { return d_->ctxOk ? ma_get_backend_name(d_->ctx.backend) : "none"; }
 
@@ -404,6 +393,7 @@ void AudioEngine::stop() {
     if (d.capOk) { ma_device_uninit(&d.cap); d.capOk = false; }
     if (d.mainOk) { ma_device_uninit(&d.mainOut); d.mainOk = false; }
     if (d.monOk) { ma_device_uninit(&d.mon); d.monOk = false; }
+    d.cal.abandon(d.engine);  // no callback can run now: an unfinished measurement is reported as failed
     d.isRunning = false;
     d.stopping.store(false);
     if (d.diagActive.exchange(false)) d.diagDone.store(true);  // keep what was recorded so far
@@ -471,20 +461,26 @@ bool AudioEngine::start(const AudioConfig& cfg, std::string& error) {
         c.noPreSilencedOutputBuffer = MA_TRUE;
         return c;
     };
-    ma_device_config pc = playCfg(outId);
-    if (ma_device_init(&d.ctx, &pc, &d.mainOut) != MA_SUCCESS) { error = "output"; stop(); return false; }
-    d.mainOk = true;
-    // Monitoring onto the device that already plays the main output would only double it
-    // (happens when no virtual cable is installed and both follow the default device).
+    // Without a virtual cable there is no main output at all: 1.0.1 sent the changed voice to the
+    // default (usually loudspeaker) device, where the microphone picked it up again. The monitor
+    // (headphones) is then the only way to preview it.
+    if (cfg.mainOutputEnabled) {
+        ma_device_config pc = playCfg(outId);
+        if (ma_device_init(&d.ctx, &pc, &d.mainOut) != MA_SUCCESS) { error = "output"; stop(); return false; }
+        d.mainOk = true;
+    }
+    // Monitoring onto the device that already plays the main output would only double it.
     auto playName = [&](const ma_device_id* id) -> std::string {
         if (!id) return defaultPlaybackName();
         for (const auto& i : d.playInfo) if (&i.id == id) return i.name;
         return "";
     };
-    const std::string outName = playName(outId);
+    const std::string outName = d.mainOk ? playName(outId) : std::string();
+    d.monFailed = false;
     if (cfg.monitorOn && !(outName.size() && outName == playName(monId))) {
         ma_device_config mc = playCfg(monId);
         if (ma_device_init(&d.ctx, &mc, &d.mon) == MA_SUCCESS) d.monOk = true;
+        else d.monFailed = true;
     }
     ma_device_config cc = ma_device_config_init(ma_device_type_capture);
     cc.capture.pDeviceID = inId;
@@ -500,11 +496,18 @@ bool AudioEngine::start(const AudioConfig& cfg, std::string& error) {
     if (ma_device_init(&d.ctx, &cc, &d.cap) != MA_SUCCESS) { error = "input"; stop(); return false; }
     d.capOk = true;
 
-    if (ma_device_start(&d.mainOut) != MA_SUCCESS) { error = "output-start"; stop(); return false; }
-    if (d.monOk) ma_device_start(&d.mon);
+    if (d.mainOk && ma_device_start(&d.mainOut) != MA_SUCCESS) { error = "output-start"; stop(); return false; }
+    if (d.monOk && ma_device_start(&d.mon) != MA_SUCCESS) {
+        // a monitor problem must not take the main path down; report it instead
+        d.stopping.store(true);  // this uninit is not a "device lost" event
+        ma_device_uninit(&d.mon);
+        d.stopping.store(false);
+        d.monOk = false;
+        d.monFailed = true;
+    }
     if (ma_device_start(&d.cap) != MA_SUCCESS) { error = "input-start"; stop(); return false; }
     d.actIn = d.cap.capture.name;
-    d.actOut = d.mainOut.playback.name;
+    d.actOut = d.mainOk ? d.mainOut.playback.name : "";
     d.actMon = d.monOk ? d.mon.playback.name : "";
     d.rerouted.store(false);
     d.isRunning = true;
@@ -524,27 +527,12 @@ void AudioEngine::setPttHeld(bool h) { d_->pttHeld.store(h); }
 void AudioEngine::setMonitorVolume(float v) { d_->monVol.store(v); }
 Soundboard& AudioEngine::soundboard() { return d_->sb; }
 
-void AudioEngine::startCalibration(float voicedSeconds) {
-    {
-        std::lock_guard<std::mutex> lk(d_->calMtx);
-        d_->calRes = CalibrationResult{};
-    }
-    d_->calProgress.store(0.0f);
-    d_->calSeconds.store(voicedSeconds);
-    d_->calRunning.store(true);
-    d_->calCmd.store(1);
-}
-void AudioEngine::cancelCalibration() {
-    d_->calCmd.store(2);
-    d_->calRunning.store(false);
-}
-
-float AudioEngine::calibrationProgress() const { return d_->calRunning.load() ? d_->calProgress.load() : 1.0f; }
-bool AudioEngine::calibrating() const { return d_->calRunning.load(); }
-CalibrationResult AudioEngine::calibrationResult() const {
-    std::lock_guard<std::mutex> lk(d_->calMtx);
-    return d_->calRes;
-}
+uint32_t AudioEngine::startCalibration(float voicedSeconds) { return d_->cal.start(voicedSeconds); }
+void AudioEngine::cancelCalibration() { d_->cal.cancel(); }
+bool AudioEngine::calibrationPending(uint32_t gen) const { return d_->cal.pending(gen); }
+bool AudioEngine::calibrationResult(uint32_t gen, CalibrationResult& out) const { return d_->cal.result(gen, out); }
+float AudioEngine::calibrationProgress() const { return d_->cal.progress(); }
+bool AudioEngine::calibrating() const { return d_->cal.measuring(); }
 
 MeterSnapshot AudioEngine::meters() const {
     const Impl& d = *d_;
@@ -561,10 +549,13 @@ MeterSnapshot AudioEngine::meters() const {
     s.cpu = d.mCpu.load();
     s.running = d.isRunning;
     s.silentSeconds = d.mSilent.load();
-    s.underruns = d.readMain.underruns();
+    // without a main output the monitor is the path that matters
+    const DriftReader& r = d.mainOk || !d.monOk ? d.readMain : d.readMon;
+    s.underruns = r.underruns();
     s.engineLatencyMs = d.engine.latencyMs();
+    s.jitterMs = (float)r.target() / 48.0f;
     // mic period + engine + jitter buffer + output period (+ ~5 ms OS mixing, typical)
-    s.latencyMs = (float)(d.capPeriod + d.engine.latencySamples() + d.readMain.target() + d.playPeriod) / 48.0f + 5.0f;
+    s.latencyMs = (float)(d.capPeriod + d.engine.latencySamples() + r.target() + d.playPeriod) / 48.0f + 5.0f;
     return s;
 }
 

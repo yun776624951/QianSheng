@@ -1,0 +1,7 @@
+// Generated from src/app/version.h.in by CMake (and build_zig.sh). The only place the version
+// is defined is project(... VERSION x.y.z) in CMakeLists.txt.
+#pragma once
+#define QS_VERSION_STRING "@PROJECT_VERSION@"
+#define QS_VERSION_MAJOR @PROJECT_VERSION_MAJOR@
+#define QS_VERSION_MINOR @PROJECT_VERSION_MINOR@
+#define QS_VERSION_PATCH @PROJECT_VERSION_PATCH@

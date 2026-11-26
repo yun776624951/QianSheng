@@ -45,11 +45,19 @@ std::string fmt(const char* f, ...) {
 
 // ============================================================================ setup
 
+void App::loadSettingsOnce() {
+    if (settingsLoaded_) return;
+    loadSettings(s);  // never throws; s.loadStatus reports a recovered or reset file
+    settingsLoaded_ = true;
+}
+
 bool App::init(void* hwnd, float dpiScale, bool fontHasCjk) {
     hwnd_ = hwnd;
     dpi_ = dpiScale;
     cjk_ = fontHasCjk;
-    loadSettings(s);
+    loadSettingsOnce();
+    // Diagnostics recordings contain the user's raw voice: do not keep them forever.
+    if (s.diagAutoClean) cleanDiagnostics(configDirectory(), 30.0 * 86400.0);
     if (!cjk_) s.language = "en";
     gZh = s.language == "zh";
     autostart_ = autostartEnabled();
@@ -240,6 +248,9 @@ void App::restartAudio() {
     c.input = s.inputDevice;
     c.output = s.outputDevice;
     c.monitor = s.monitorDevice;
+    // An empty output means no virtual cable was found (the output list has no "follow default"
+    // entry): then nothing may go to the loudspeakers, only the monitor can preview the voice.
+    c.mainOutputEnabled = !s.outputDevice.empty();
     c.monitorOn = s.monitorOn;
     c.monitorVolume = s.monitorVolume;
     c.lowLatency = s.lowLatency;
@@ -290,7 +301,7 @@ void App::startCalibration() {
         toast(TR("音频未运行，先在「设备」页检查麦克风", "Audio is not running - check the microphone on the Devices page"));
         return;
     }
-    audio.startCalibration(6.0f);
+    calibGen_ = audio.startCalibration(6.0f);
     calibPopup_ = true;
     calibDone_ = false;
 }
@@ -381,8 +392,10 @@ void App::tick(double now) {
         chooseDefaultDevices(false);
         restartAudio();
     }
-    if (calibPopup_ && !calibDone_ && !audio.calibrating()) {
-        lastCal_ = audio.calibrationResult();
+    if (calibPopup_ && !calibDone_ && !audio.calibrationPending(calibGen_)) {
+        // only ever the result of the request this popup made (failed/cancelled = invalid)
+        lastCal_ = CalibrationResult{};
+        audio.calibrationResult(calibGen_, lastCal_);
         calibDone_ = true;
         if (lastCal_.valid) applyCalibration(lastCal_);
     }
@@ -574,6 +587,7 @@ void App::frame() {
     ImGui::Begin("##main", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoSavedSettings);
 
     drawTopBar();
+    drawConfigNotice();
     drawBanners();
 
     const float statusH = ImGui::GetFrameHeightWithSpacing() + 8 * dpi_;
@@ -673,6 +687,20 @@ void App::drawTopBar() {
     ImGui::Separator();
 }
 
+void App::drawConfigNotice() {
+    if (configNoticeDismissed_) return;
+    const bool restored = s.loadStatus == ConfigLoadStatus::RestoredFromBackup;
+    if (!restored && s.loadStatus != ConfigLoadStatus::ResetCorrupt) return;
+    std::string text = restored ? TR("⚠ 设置文件 QianSheng.json 已损坏，已从上一次的备份恢复。", "⚠ QianSheng.json was damaged; your settings were restored from the last backup.")
+                                : TR("⚠ 设置文件 QianSheng.json 已损坏且没有可用的备份，已恢复为默认设置（我的预设可能丢失）。", "⚠ QianSheng.json was damaged and no backup was usable; defaults are in use (your presets may be gone).");
+    if (!s.quarantinedPath.empty()) text += fmt(TR(" 原文件已改名保留为：%s", " The damaged file was kept as: %s"), s.quarantinedPath.c_str());
+    ImGui::PushStyleColor(ImGuiCol_Text, kWarn);
+    ImGui::TextWrapped("%s", text.c_str());
+    ImGui::PopStyleColor();
+    ImGui::SameLine();
+    if (ImGui::SmallButton(TR("知道了##cfg", "OK##cfg"))) configNoticeDismissed_ = true;
+}
+
 void App::drawBanners() {
     const MeterSnapshot m = audio.meters();
     auto banner = [&](const ImVec4& c, const std::string& text) {
@@ -733,7 +761,28 @@ void App::drawBanners() {
             banner(kWarn, TR("⚠ 麦克风一直是完全无声：请检查所选麦克风、静音开关，或 Windows 隐私设置中的麦克风权限。",
                              "⚠ The microphone delivers pure silence: check the selected device, its mute switch, or Windows microphone privacy settings."));
     }
-    if (m.running && !outputIsVirtualCable()) {
+    if (m.running && s.monitorOn && audio.monitorFailed()) {
+        banner(kWarn, fmt(TR("⚠ 监听设备「%s」无法打开，现在听不到监听。请在「设备」页换一个监听设备，或点重试。",
+                             "⚠ The monitor device \"%s\" could not be opened, so monitoring is silent. Pick another monitor device on the Devices page or retry."),
+                          monitorDeviceShown().c_str()));
+        ImGui::SameLine();
+        if (ImGui::SmallButton(TR("重试##mon", "Retry##mon"))) { chooseDefaultDevices(false); restartAudio(); }
+    }
+    if (m.running && s.outputDevice.empty()) {
+        // no virtual cable: nothing goes to the loudspeakers (no echo/feedback), others hear nothing
+        banner(kWarn, TR("⚠ 没有检测到虚拟声卡：变声后的声音现在不会送给任何软件，别人听不到。装好 VB-CABLE 之前，可以打开监听戴耳机试听。",
+                         "⚠ No virtual cable found: the changed voice is not sent anywhere, so nobody else hears it. Until VB-CABLE is installed you can preview it in headphones."));
+        if (!s.monitorOn) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton(TR("打开监听试听（请戴耳机）", "Preview in headphones"))) {
+                s.monitorOn = true;
+                restartAudio();
+                markDirty();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton(TR("怎么安装？", "How to install?"))) requestTab_ = 4;
+    } else if (m.running && !outputIsVirtualCable()) {
         banner(kWarn, TR("⚠ 当前输出不是虚拟声卡：别人听不到变声。请安装 VB-CABLE 并在「设备」页把输出设为 CABLE Input。",
                          "⚠ Output is not a virtual cable, so others cannot hear the changed voice. Install VB-CABLE and select CABLE Input on the Devices page."));
         ImGui::SameLine();
@@ -784,15 +833,7 @@ void App::drawPresetPanel() {
                     std::string path;
                     if (pickJsonFile(hwnd_, true, path)) writeFileAtomic(path, presetToJson(*p));
                 }
-                if (ImGui::MenuItem(TR("删除", "Delete"))) {
-                    const std::string id = p->id;
-                    s.userPresets.erase(std::remove_if(s.userPresets.begin(), s.userPresets.end(), [&](const Preset& q) { return q.id == id; }), s.userPresets.end());
-                    if (s.presetId == id) s.presetId = "original";
-                    markDirty();
-                    ImGui::EndPopup();
-                    ImGui::PopID();
-                    return;  // list changed
-                }
+                if (ImGui::MenuItem(TR("删除…", "Delete..."))) pendingDeleteId_ = p->id;  // confirmed below
                 ImGui::EndPopup();
             }
             ImGui::PopID();
@@ -802,12 +843,38 @@ void App::drawPresetPanel() {
     if (ImGui::Button(TR("导入预设…", "Import preset..."), ImVec2(-FLT_MIN, 0))) {
         std::string path, text;
         Preset p;
-        if (pickJsonFile(hwnd_, false, path) && readFile(path, text) && presetFromJson(text, p)) {
-            for (auto& q : s.userPresets) if (q.id == p.id) p.id += "_2";
-            s.userPresets.push_back(p);
-            selectPreset(p.id);
-            markDirty();
+        if (pickJsonFile(hwnd_, false, path)) {
+            if (readFile(path, text) && presetFromJson(text, p)) {
+                p.id = makeUniquePresetId(s.userPresets, p.id);
+                s.userPresets.push_back(p);
+                selectPreset(p.id);
+                markDirty();
+            } else {
+                toast(TR("无法导入：不是有效的千声预设文件", "Import failed: not a valid QianSheng preset file"));
+            }
         }
+    }
+
+    // delete confirmation for a user preset (requested from its context menu)
+    if (!pendingDeleteId_.empty() && !ImGui::IsPopupOpen("##confirmdel")) ImGui::OpenPopup("##confirmdel");
+    if (ImGui::BeginPopupModal("##confirmdel", nullptr, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar)) {
+        const Preset* dp = findPreset(pendingDeleteId_);
+        ImGui::TextUnformatted(fmt(TR("确定删除预设「%s」？此操作无法撤销。", "Delete the preset \"%s\"? This cannot be undone."),
+                                   dp ? presetName(*dp).c_str() : "?").c_str());
+        if (ImGui::Button(TR("删除", "Delete"))) {
+            const std::string id = pendingDeleteId_;
+            s.userPresets.erase(std::remove_if(s.userPresets.begin(), s.userPresets.end(), [&](const Preset& q) { return q.id == id; }), s.userPresets.end());
+            if (s.presetId == id) s.presetId = "original";
+            markDirty();
+            pendingDeleteId_.clear();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(TR("取消##del", "Cancel##del"))) {
+            pendingDeleteId_.clear();
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
     }
 }
 
@@ -852,7 +919,6 @@ void App::drawVoiceTab() {
     }
     ImGui::SameLine();
     if (ImGui::SmallButton(TR("另存为我的预设…", "Save as my preset..."))) {
-        savePresetPopup_ = true;
         std::snprintf(nameBuf_, sizeof nameBuf_, "%s", cur ? (presetName(*cur) + TR(" (我的)", " (mine)")).c_str() : "My voice");
         ImGui::OpenPopup("##savepreset");
     }
@@ -863,8 +929,7 @@ void App::drawVoiceTab() {
         if ((ImGui::Button(TR("保存", "Save")) || enter) && nameBuf_[0]) {
             Preset np;
             np.nameZh = np.nameEn = nameBuf_;
-            np.id = std::string("user:") + nameBuf_;
-            for (auto& q : s.userPresets) if (q.id == np.id) np.id += "_" + std::to_string((int)s.userPresets.size());
+            np.id = makeUniquePresetId(s.userPresets, std::string("user:") + nameBuf_);
             np.category = PresetCategory::User;
             np.params = p;
             np.needsCalibration = p.pitchAdaptive;
@@ -1222,7 +1287,8 @@ void App::drawDeviceTab() {
     if (ImGui::Checkbox(TR("低延迟模式", "Low-latency mode"), &ll)) { s.lowLatency = ll; restart = true; }
     helpMarker(TR("缩短处理窗口和缓冲。同时关闭 AI 降噪时延迟最低。极低沉的嗓音（<70 Hz）在此模式下效果会差一点。",
                   "Shorter processing windows and buffers; lowest with AI noise suppression off. Very deep voices (<70 Hz) sound slightly worse."));
-    ImGui::Text("%s %.0f ms   %s %.0f ms   CPU %.1f%%", TR("总延迟约", "Total latency ~"), m.latencyMs, TR("其中变声算法", "of which processing"), m.engineLatencyMs, m.cpu * 100.0f);
+    ImGui::Text("%s %.0f ms   %s %.0f ms   %s %.0f ms   CPU %.1f%%", TR("总延迟约", "Total latency ~"), m.latencyMs, TR("其中变声算法", "of which processing"),
+                m.engineLatencyMs, TR("抖动缓冲", "jitter buffer"), m.jitterMs, m.cpu * 100.0f);
     ImGui::TextDisabled("%s %s   %s %u", TR("音频接口", "Audio API"), audio.backendName().c_str(), TR("缓冲欠载次数", "Buffer underruns"), m.underruns);
     if (ImGui::Button(TR("刷新设备列表", "Refresh devices"))) chooseDefaultDevices(false);
     ImGui::SameLine();
@@ -1369,6 +1435,19 @@ void App::drawDiagnosticsSection() {
             if (!diag_.folder.empty() && ImGui::Button(TR("打开诊断文件夹", "Open diagnostics folder"))) openFolder(diag_.folder);
         }
     }
+    ImGui::TextColored(kWarn, "%s", TR("注意：诊断录音包含你的原声，只保存在本机。发给别人之前请确认你愿意分享。",
+                                      "Note: the recordings contain your own voice and stay on this PC. Only share them if you are comfortable with that."));
+    if (ImGui::Button(TR("删除全部诊断录音", "Delete all diagnostics recordings"))) {
+        const int n = cleanDiagnostics(configDirectory(), -1.0);
+        diagShown_ = false;
+        toast(fmt(TR("已删除 %d 份诊断录音", "Deleted %d diagnostics recordings"), n));
+    }
+    ImGui::SameLine();
+    bool ac = s.diagAutoClean;
+    if (ImGui::Checkbox(TR("自动删除 30 天前的诊断录音", "Auto-delete recordings older than 30 days"), &ac)) {
+        s.diagAutoClean = ac;
+        markDirty();
+    }
 }
 
 // ============================================================================ status bar, toast
@@ -1500,8 +1579,8 @@ void App::drawWizard() {
                 ImGui::TextWrapped("%s", TR("千声会把变声后的声音送进它，其他软件选「CABLE Output」当麦克风即可。", "QianSheng sends the changed voice into it; other apps use \"CABLE Output\" as their microphone."));
                 if (s.outputDevice != cable && ImGui::Button(TR("使用它作为输出", "Use it as output"))) { s.outputDevice = cable; restart = true; }
             } else {
-                ImGui::TextWrapped("%s", TR("Windows 不允许普通程序直接当麦克风，需要一个免费的虚拟声卡驱动 VB-CABLE（官方、免费、已签名）。\n1. 打开官网下载 VBCABLE_Driver_Pack。\n2. 解压，右键 VBCABLE_Setup_x64.exe → 以管理员身份运行 → Install Driver。\n3. 安装后点“重新检测”（个别电脑需要重启）。\n\n也可以先跳过：开启监听用耳机试听效果。",
-                                            "Windows doesn't let normal programs act as a microphone, so install the free VB-CABLE driver (official, free, signed).\n1. Download VBCABLE_Driver_Pack from the official site.\n2. Unzip, right-click VBCABLE_Setup_x64.exe > Run as administrator > Install Driver.\n3. Press \"Detect again\" (some PCs need a reboot).\n\nYou can also skip for now and preview with headphones (monitor)."));
+                ImGui::TextWrapped("%s", TR("Windows 不允许普通程序直接当麦克风，需要一个免费的虚拟声卡驱动 VB-CABLE（官方、免费、已签名）。\n1. 打开官网下载 VBCABLE_Driver_Pack。\n2. 解压，右键 VBCABLE_Setup_x64.exe → 以管理员身份运行 → Install Driver。\n3. 安装后点“重新检测”（个别电脑需要重启）。\n\n装好之前千声不会把声音放到扬声器上。也可以先跳过：开启监听并戴耳机试听效果。",
+                                            "Windows doesn't let normal programs act as a microphone, so install the free VB-CABLE driver (official, free, signed).\n1. Download VBCABLE_Driver_Pack from the official site.\n2. Unzip, right-click VBCABLE_Setup_x64.exe > Run as administrator > Install Driver.\n3. Press \"Detect again\" (some PCs need a reboot).\n\nUntil then QianSheng plays nothing on your speakers. You can skip for now and preview in headphones (monitor)."));
                 if (ImGui::Button(TR("打开 VB-CABLE 官网", "Open VB-CABLE website"))) openUrl("https://vb-audio.com/Cable/");
                 ImGui::SameLine();
                 if (ImGui::Button(TR("重新检测", "Detect again"))) {

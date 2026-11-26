@@ -20,4 +20,9 @@ struct DiagSummary {
 // headerText: anything worth keeping in report.txt (versions, devices, settings).
 DiagSummary saveDiagnostics(const DiagCapture& cap, const std::string& baseDir, const std::string& headerText, bool zh);
 
+// Deletes <baseDir>/diagnostics/diag-YYYYMMDD-HHMMSS folders (they contain the user's raw voice):
+// only those older than maxAgeSeconds, or all of them when maxAgeSeconds < 0. Nothing else under
+// baseDir is ever touched. Returns how many folders were removed.
+int cleanDiagnostics(const std::string& baseDir, double maxAgeSeconds);
+
 }  // namespace qs

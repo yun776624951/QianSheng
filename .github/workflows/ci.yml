@@ -1,0 +1,65 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-msvc:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (Visual Studio 2022, x64)
+        run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+      - name: Build
+        run: cmake --build build --config Release --parallel
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash -Algorithm SHA256 build/Release/QianSheng.exe).Hash.ToLower()
+          "$h  QianSheng.exe" | Out-File -Encoding ascii build/Release/QianSheng.exe.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QianSheng-windows-x64
+          path: |
+            build/Release/QianSheng.exe
+            build/Release/QianSheng.exe.sha256
+
+  linux-sanitizers:
+    # The DSP core and the settings code are platform independent: run their tests under
+    # AddressSanitizer + UndefinedBehaviorSanitizer.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined"
+      - name: Build
+        run: cmake --build build --parallel
+      - name: Test
+        env:
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: ctest --test-dir build --output-on-failure
+
+  linux-tsan:
+    # Thread-safety of the lock-free pieces (calibration hand-off, ring buffer + drift reader).
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure
+        run: >
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo
+          -DCMAKE_CXX_FLAGS="-fsanitize=thread" -DCMAKE_C_FLAGS="-fsanitize=thread"
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=thread"
+      - name: Build
+        run: cmake --build build --parallel --target test_calibration_channel test_drift_reader
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -R "calibration_channel|drift_reader"

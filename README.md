@@ -153,10 +153,12 @@ tools/        离线渲染、客观测试(analyze.py)、Linux 界面预览等开
 third_party/  Dear ImGui、miniaudio、RNNoise(v0.1.1，已去掉 VLA 以支持 MSVC)、nlohmann/json
 ```
 
-### 编译
+### 编译与测试
 - **Visual Studio 2019/2022**（勾选“使用 C++ 的桌面开发”）+ CMake：双击 `build.bat`，或
-  `cmake -S . -B build-msvc -A x64 && cmake --build build-msvc --config Release`
-- **在 Linux / macOS 上交叉编译**（发布版就是这样编的）：`pip install ziglang`，然后 `./build_zig.sh`，输出 `build/win/QianSheng.exe`
+  `cmake -S . -B build-msvc -A x64 && cmake --build build-msvc --config Release`。这是参考发布构建（CI 同样如此），额外启用了 `/DEPENDENTLOADFLAG:0x800`（只从 System32 加载 DLL）、`/guard:cf` 和 `/CETCOMPAT`。
+- **自动化测试**：`ctest --test-dir build-msvc -C Release --output-on-failure`。`tests/test_*.cpp` 每个文件都是独立程序，CMake 会自动收集；覆盖变调精度、恒等透明度与延迟、块大小无关性、全部预设、嗓音测量、损坏/恶意的设置与预设文件、测量线程交接、抖动缓冲长时仿真和 DLL 加载路径。非 Windows 平台只构建 DSP/设置库与测试（CI 在 Linux 上用 ASan/UBSan/TSan 跑）。
+- **版本号只在 `CMakeLists.txt` 的 `project(... VERSION x.y.z)` 定义**，`version.h`、资源文件和清单都由模板生成。
+- **在 Linux / macOS 上交叉编译**：`pip install ziglang`，然后 `./build_zig.sh`，输出 `build/win/QianSheng.exe`（不含上述 MSVC 链接加固）。
 - 离线试听任意预设：`tools/render.cpp`（见文件头注释）
 
 ---

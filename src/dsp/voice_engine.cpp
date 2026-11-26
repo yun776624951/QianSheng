@@ -138,8 +138,12 @@ void VoiceEngine::applyShifterParams() {
     shifter_.setParams(sp);
 }
 
-void VoiceEngine::setParams(const VoiceParams& p) {
-    p_ = p;
+void VoiceEngine::setParams(const VoiceParams& in) {
+    // Everything downstream (and reset()) works on the clamped copy, so values from a damaged
+    // settings file or an imported preset can never produce NaN/Inf coefficients.
+    p_ = in;
+    sanitize(p_);
+    const VoiceParams& p = p_;
     const int ramp = (int)(0.01f * kFs);
     inGain_.set(dbToGain(clampv(p.inputGainDb, -30.0f, 40.0f)), ramp);
     outGain_.set(dbToGain(clampv(p.outputGainDb, -30.0f, 20.0f)), ramp);
@@ -163,6 +167,29 @@ void VoiceEngine::setParams(const VoiceParams& p) {
     reverb_.set(p.reverbSize, p.reverbDamp);
     comp_.set(p.compThresholdDb, p.compRatio, 0.0f);
     applyShifterParams();
+}
+
+void VoiceEngine::resetAfterNonFinite() {
+    hp1_.reset();
+    hp2_.reset();
+    gate_.reset();
+    shifter_.reset();
+    dryLine_.clear();
+    breath_.reset();
+    eq_.reset();
+    dist_.reset();
+    ring_.reset();
+    crush_.reset();
+    band_.reset();
+    chorus_.reset();
+    echo_.reset();
+    reverb_.reset();
+    comp_.reset();
+    limiter_.reset();
+    voicedW_ = 0.0f;
+    lvlIn_ = lvlOut_ = 0.0f;
+    autoGain_ = 1.0f;
+    ++m_.nonFiniteResets;
 }
 
 int VoiceEngine::latencySamples() const {
@@ -223,6 +250,7 @@ void VoiceEngine::process(const float* in, float* out, int n, const float* sfx) 
         const float vTarget = shifter_.voiced() ? 1.0f : 0.0f;
         const float vCoef = 1.0f - onePoleCoef(0.01f, kFs);
         float outPeak = 0.0f;
+        bool nonFinite = false;
         for (int i = 0; i < len; ++i) {
             const float d = dry_[(size_t)i];
             float v = wet_[(size_t)i] + dryMix_.next() * d;
@@ -258,8 +286,16 @@ void VoiceEngine::process(const float* in, float* out, int n, const float* sfx) 
             o *= autoGain_ * outGain_.next();
             if (s) o += s[i];
             o = limiter_.process(o);
+            if (!std::isfinite(o)) nonFinite = true;
             y[i] = o;
             outPeak = std::max(outPeak, std::fabs(o));
+        }
+        if (nonFinite) {
+            // A NaN/Inf would otherwise stay in the filter states forever: silence this chunk
+            // and start the chain afresh (no allocation; the denoiser is left alone).
+            std::fill(y, y + len, 0.0f);
+            outPeak = 0.0f;
+            resetAfterNonFinite();
         }
 
         m_.inPeakDb = gainToDb(inPeak);

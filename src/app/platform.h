@@ -1,6 +1,7 @@
 // Small OS helpers (Windows implementation, portable stubs elsewhere).
 #pragma once
 #include <string>
+#include <vector>
 
 namespace qs {
 
@@ -14,6 +15,14 @@ bool fileExists(const std::string& utf8Path);
 bool readFile(const std::string& utf8Path, std::string& out);
 bool writeFileAtomic(const std::string& utf8Path, const std::string& data);
 bool makeDirectory(const std::string& utf8Path);  // true if it exists afterwards
+bool renameFile(const std::string& from, const std::string& to);  // replaces `to` if it exists
+bool copyFile(const std::string& from, const std::string& to);    // replaces `to` if it exists
+// Names (not paths) of the direct subdirectories of `dir`; empty if it does not exist.
+std::vector<std::string> listSubdirectories(const std::string& dir);
+// Deletes a directory tree. Never follows junctions/symlinks (the link itself is removed).
+bool removeDirectoryTree(const std::string& dir);
+// Seconds since the last modification of a file or directory, < 0 if unknown.
+double ageSeconds(const std::string& path);
 
 void openUrl(const std::string& url);
 void openFolder(const std::string& utf8Path);

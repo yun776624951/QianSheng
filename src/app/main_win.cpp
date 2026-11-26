@@ -204,6 +204,10 @@ bool loadFonts(float sizePx) {
 }  // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
+    // DLLs loaded at run time come from System32 only, never from the exe's folder (portable
+    // copies often sit in Downloads next to anything a browser saved). Static imports are
+    // covered by the /DEPENDENTLOADFLAG link option.
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     // Single instance: bring the running copy to the front instead.
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"Local\\QianShengVoiceChangerSingleInstance");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -228,14 +232,10 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
 
     static qs::App app;
     gApp = &app;
-    {
-        // read the window size + language before creating the window
-        qs::AppSettings tmp;
-        qs::loadSettings(tmp);
-        qs::gZh = tmp.language != "en";
-        app.s.windowW = tmp.windowW;
-        app.s.windowH = tmp.windowH;
-    }
+    // Settings are read once, before the window exists (size + language); App::init reuses them,
+    // so a recovered/reset settings file is still reported in the UI.
+    app.loadSettingsOnce();
+    qs::gZh = app.s.language != "en";
     const int w = (int)((app.s.windowW > 0 ? app.s.windowW : 1180) * dpi);
     const int h = (int)((app.s.windowH > 0 ? app.s.windowH : 760) * dpi);
     HWND hwnd = CreateWindowExW(0, kClassName, qs::gZh ? L"千声 · 实时变声器" : L"QianSheng · real-time voice changer", WS_OVERLAPPEDWINDOW,

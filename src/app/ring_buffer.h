@@ -45,12 +45,18 @@ private:
     std::atomic<uint64_t> w_{0}, r_{0};
 };
 
+// The target fill grows by 1 ms on every underrun (adaptive jitter buffer) and - since 1.1.0 -
+// shrinks back by 1 ms at most every 10 s once the system has been calm: no underrun for 5
+// minutes and, over the last 5-10 minutes, the tightest moment still had more headroom than one
+// step plus 2 ms. Periodic stalls therefore keep the buffer as large as they need; when they
+// stop, the latency returns to the minimum instead of staying high for the whole session.
 class DriftReader {
 public:
-    void init(SpscRing* ring, int targetFill, int maxTarget) {
+    void init(SpscRing* ring, int targetFill, int maxTarget, int sampleRate = 48000) {
         ring_ = ring;
         baseTarget_ = target_ = targetFill;
         maxTarget_ = maxTarget;
+        sr_ = sampleRate > 0 ? sampleRate : 48000;
         reset();
     }
     void reset() {
@@ -60,6 +66,8 @@ public:
         fillAvg_ = -1.0;
         target_ = baseTarget_;
         targetPub_.store(target_);
+        sinceUnderrun_ = sinceShrink_ = bucketAge_ = 0;
+        marginCur_ = marginPrev_ = kNoMargin;
     }
     // Reads n frames, writing `channels` copies of each sample (interleaved) scaled by gain.
     void read(float* out, int n, int channels, float gain) {
@@ -85,10 +93,14 @@ public:
             std::memset(out, 0, sizeof(float) * (size_t)n * (size_t)channels);
             primed_ = false;
             underruns_.fetch_add(1, std::memory_order_relaxed);
-            target_ = std::min(maxTarget_, target_ + 48);  // adaptive jitter buffer
+            target_ = std::min(maxTarget_, target_ + kStep);  // adaptive jitter buffer
             targetPub_.store(target_, std::memory_order_relaxed);
+            sinceUnderrun_ = sinceShrink_ = 0;
+            marginCur_ = marginPrev_ = 0.0;  // no shrinking until calm periods are measured again
             return;
         }
+        // headroom at this read: how much more the ring could have been short without an underrun
+        marginCur_ = std::min(marginCur_, (double)avail - (end + 3.0));
         double p = frac_;
         for (int k = 0; k < n; ++k) {
             const size_t i = (size_t)p;
@@ -100,18 +112,49 @@ public:
         const size_t consumeN = (size_t)p - 1;
         ring_->consume(consumeN);
         frac_ = p - (double)consumeN;
+        maybeShrink(n);
     }
     // Safe to call from other threads.
     int target() const { return targetPub_.load(std::memory_order_relaxed); }
     uint32_t underruns() const { return underruns_.load(std::memory_order_relaxed); }
     uint32_t skips() const { return skips_.load(std::memory_order_relaxed); }
     double ratio() const { return ratio_; }  // audio thread only
+    int baseTarget() const { return baseTarget_; }
 
 private:
+    static constexpr int kStep = 48;                 // 1 ms at 48 kHz
+    static constexpr double kSafety = 96.0;          // headroom that must remain after a step (2 ms)
+    static constexpr int kQuietSeconds = 300;        // no underrun for this long before shrinking
+    static constexpr int kStepSeconds = 10;          // at most one step per this many seconds
+    static constexpr int kBucketSeconds = 300;       // headroom is remembered over 1-2 buckets
+    static constexpr double kNoMargin = 1e18;
+
+    void maybeShrink(int n) {
+        sinceUnderrun_ += (uint64_t)n;
+        sinceShrink_ += (uint64_t)n;
+        bucketAge_ += (uint64_t)n;
+        if (bucketAge_ >= (uint64_t)kBucketSeconds * (uint64_t)sr_) {
+            marginPrev_ = marginCur_;
+            marginCur_ = kNoMargin;
+            bucketAge_ = 0;
+        }
+        if (target_ <= baseTarget_) return;
+        if (sinceUnderrun_ < (uint64_t)kQuietSeconds * (uint64_t)sr_ || sinceShrink_ < (uint64_t)kStepSeconds * (uint64_t)sr_) return;
+        if (std::min(marginCur_, marginPrev_) < kStep + kSafety) return;
+        target_ = std::max(baseTarget_, target_ - kStep);
+        targetPub_.store(target_, std::memory_order_relaxed);
+        sinceShrink_ = 0;
+        // the fill settles one step lower, and so does the worst-case headroom seen so far
+        marginCur_ -= kStep;
+        marginPrev_ -= kStep;
+    }
+
     SpscRing* ring_ = nullptr;
-    int baseTarget_ = 960, target_ = 960, maxTarget_ = 4800;
+    int baseTarget_ = 960, target_ = 960, maxTarget_ = 4800, sr_ = 48000;
     bool primed_ = false;
     double frac_ = 1.0, ratio_ = 1.0, fillAvg_ = -1.0;
+    uint64_t sinceUnderrun_ = 0, sinceShrink_ = 0, bucketAge_ = 0;
+    double marginCur_ = kNoMargin, marginPrev_ = kNoMargin;
     std::atomic<uint32_t> underruns_{0}, skips_{0};
     std::atomic<int> targetPub_{960};
 };

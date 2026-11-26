@@ -142,4 +142,30 @@ DiagSummary saveDiagnostics(const DiagCapture& cap, const std::string& baseDir, 
     return r;
 }
 
+namespace {
+// "diag-" + 8 digits + "-" + 6 digits, exactly what saveDiagnostics() creates.
+bool isDiagFolderName(const std::string& n) {
+    if (n.size() != 20 || n.compare(0, 5, "diag-") != 0 || n[13] != '-') return false;
+    for (size_t i = 5; i < n.size(); ++i)
+        if (i != 13 && (n[i] < '0' || n[i] > '9')) return false;
+    return true;
+}
+}  // namespace
+
+int cleanDiagnostics(const std::string& baseDir, double maxAgeSeconds) {
+    if (baseDir.empty()) return 0;
+    const std::string root = joinPath(baseDir, "diagnostics");
+    int removed = 0;
+    for (const std::string& name : listSubdirectories(root)) {
+        if (!isDiagFolderName(name)) continue;
+        const std::string dir = joinPath(root, name);
+        if (maxAgeSeconds >= 0.0) {
+            const double age = ageSeconds(dir);
+            if (age < 0.0 || age < maxAgeSeconds) continue;
+        }
+        if (removeDirectoryTree(dir)) ++removed;
+    }
+    return removed;
+}
+
 }  // namespace qs
