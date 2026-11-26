@@ -1,0 +1,13 @@
+# QianSheng AI voice (training + realtime inference) - Python dependencies.
+# PyTorch/torchaudio are installed separately from the PyTorch CUDA index by setup_env.ps1
+# (torch==2.7.1 + cu128, the pair verified by RVC 2.3; torch must stay below 2.8 for RVC).
+# Bounds follow RVC 2.3's requirements (numpy 1.x, librosa 0.10, transformers 4.49).
+numpy>=1.26.4,<2
+scipy>=1.13.1,<2
+soundfile>=0.13.0,<1
+librosa>=0.10.2,<0.11
+faiss-cpu>=1.8.0,<2
+scikit-learn>=1.6.0,<2
+tqdm>=4.66,<5
+transformers>=4.49.0,<4.50
+av>=15.1.0,<16
