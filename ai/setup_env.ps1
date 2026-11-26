@@ -117,16 +117,25 @@ $files = @(
     @{ path = 'hubert_base/config.json'; size = 1492; gitsha1 = '6f40f9bd2481c05c03d59f2b36f016fedc386187' },
     @{ path = 'hubert_base/preprocessor_config.json'; size = 225; gitsha1 = '3cb012fae1b439d92a815fec1c09fa0ce19fd6bf' },
     @{ path = 'hubert_base/pytorch_model.bin'; size = 189206711; sha256 = 'cc8c20f4b90a520757260197a3ff2505705a7adbd20ad9eeaa4e1a9b38442ef5' },
-    @{ path = 'rmvpe.pt'; size = 181184272; sha256 = '6d62215f4306e3ca278246188607209f09af3dc77ed4232efdd069798c4ec193' },
+    @{ path = 'rmvpe/rmvpe.pt'; src = 'rmvpe.pt'; size = 181184272; sha256 = '6d62215f4306e3ca278246188607209f09af3dc77ed4232efdd069798c4ec193' },
     @{ path = 'pretrained_v2/f0G48k.pth'; size = 75465569; sha256 = 'b5d51f589cc3632d4eae36a315b4179397695042edc01d15312e1bddc2b764a4' },
     @{ path = 'pretrained_v2/f0D48k.pth'; size = 142875703; sha256 = '2269b73c7a4cf34da09aea99274dabf99b2ddb8a42cbfb065fb3c0aa9a2fc748' }
 )
 $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+# Layout follows RVC 2.3 (assets/rmvpe/rmvpe.pt); migrate a file left by an older installer.
+$legacyRmvpe = Join-Path $assets 'rmvpe.pt'
+$newRmvpe = Join-Path $assets 'rmvpe\rmvpe.pt'
+if ((Test-Path $legacyRmvpe) -and -not (Test-Path $newRmvpe)) {
+    New-Item -ItemType Directory -Force -Path (Split-Path $newRmvpe) | Out-Null
+    Move-Item -Force $legacyRmvpe $newRmvpe
+}
 foreach ($f in $files) {
     $dest = Join-Path $assets ($f.path -replace '/', '\')
     New-Item -ItemType Directory -Force -Path (Split-Path $dest) -ErrorAction Stop | Out-Null
     if (Test-Hash $dest $f) { Emit 'weights' 'ok' "$($f.path) already present"; continue }
-    $url = "$HfBase/lj1995/VoiceConversionWebUI/resolve/main/$($f.path)"
+    $remote = $f.path
+    if ($f.src) { $remote = $f.src }
+    $url = "$HfBase/lj1995/VoiceConversionWebUI/resolve/main/$remote"
     $tmp = "$dest.part"
     Emit 'weights' 'running' "Downloading $($f.path)" @{ bytes = $f.size }
     $rc = Invoke-Native $curl @('--fail', '--location', '--retry', '3', '--retry-delay', '3', '--continue-at', '-', '--silent', '--show-error', '--output', $tmp, $url)

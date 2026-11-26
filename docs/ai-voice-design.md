@@ -26,7 +26,7 @@
 ```
 AIRoot/
   env/                      Python venv（setup_env.ps1 创建）
-  assets/hubert_base/ assets/rmvpe.pt assets/pretrained_v2/f0G48k.pth f0D48k.pth
+  assets/hubert_base/ assets/rmvpe/rmvpe.pt assets/pretrained_v2/f0G48k.pth f0D48k.pth   （与 RVC 2.3 的 assets 布局一致）
   models/<声线名>/model.pth          RVC 小模型（推理用）
                  /model.index        faiss 检索索引（added_*.index 改名）
                  /qs_model.json      千声元数据（见 §5）
