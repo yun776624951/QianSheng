@@ -1,0 +1,124 @@
+// Device layer: microphone -> VoiceEngine -> virtual cable (+ optional monitor).
+// Uses miniaudio (WASAPI shared mode on Windows). Everything public is called from
+// the UI thread; the audio callbacks only touch lock-free state (plus try_lock).
+#pragma once
+#include <memory>
+#include <string>
+#include <vector>
+#include "../dsp/voice_engine.h"
+#include "soundboard.h"
+
+namespace qs {
+
+struct AudioDeviceInfo {
+    std::string name;
+    bool isDefault = false;
+    bool virtualCable = false;  // playback side of a virtual cable, e.g. "CABLE Input"
+    bool loopbackRisk = false;  // capture side of a virtual cable / stereo mix: feedback risk
+    bool handsFree = false;     // Bluetooth hands-free (narrow-band) microphone
+    bool headphones = false;    // name looks like headphones / a headset
+    bool speakers = false;      // name looks like loudspeakers (monitoring there feeds back into the mic)
+};
+
+// One 10 ms-ish analysis frame recorded by the diagnostics recorder.
+struct DiagFrame {
+    float inDb = -120.0f, outDb = -120.0f, inF0 = 0.0f, outF0 = 0.0f, vad = 0.0f;
+    unsigned char voiced = 0, gate = 0;
+};
+struct DiagCapture {
+    std::vector<float> mic;   // raw microphone, 48 kHz, interleaved micChannels (1, or the first 2 of an array)
+    int micChannels = 1;
+    int deviceChannels = 1, usedChannel = 0;  // microphone channel count and the one in use
+    float channelCorr = 0.0f;                 // ch0/ch1 correlation (-1 = anti-phase array)
+    std::vector<float> out;   // what was sent to the output device
+    std::vector<DiagFrame> frames;
+    std::vector<int> frameLens;  // samples per frame (host block sizes)
+};
+
+struct AudioConfig {
+    std::string input, output, monitor;  // device names, "" = follow the Windows default device
+    bool monitorOn = false;
+    float monitorVolume = 0.8f;
+    bool lowLatency = false;
+    bool denoise = true;
+};
+
+struct MeterSnapshot {
+    float inDb = -120.0f, outDb = -120.0f;
+    float inF0 = 0.0f, outF0 = 0.0f, medianF0 = 0.0f, vad = 0.0f;
+    bool gateOpen = false, voiced = false, outputOpen = true;
+    float cpu = 0.0f;           // fraction of the real-time budget used by the audio callback
+    float latencyMs = 0.0f;     // estimated microphone-to-output latency
+    float engineLatencyMs = 0.0f;
+    unsigned underruns = 0;
+    bool running = false;
+    float silentSeconds = 0.0f; // capture delivered pure digital silence for this long
+};
+
+class AudioEngine {
+public:
+    AudioEngine();
+    ~AudioEngine();
+
+    bool initContext(std::string& error);
+    void refreshDevices();
+    const std::vector<AudioDeviceInfo>& captureDevices() const;
+    const std::vector<AudioDeviceInfo>& playbackDevices() const;
+    std::string defaultCaptureName() const;   // a safe microphone: the default unless it is a loopback device
+    std::string defaultPlaybackName() const;  // Windows default playback device ("" if unknown)
+    std::string firstVirtualCable() const;    // "" if none installed
+    bool defaultPlaybackIsVirtual() const;    // Windows default output is a virtual cable (VB-CABLE install side effect)
+    bool defaultCaptureIsRisky() const;       // Windows default input is a cable / stereo mix
+    std::string bestRealPlayback() const;     // a real output device, headphones first
+    // Devices actually opened by the last start() ("follow default" resolved).
+    std::string activeInput() const;
+    std::string activeOutput() const;
+    std::string activeMonitor() const;
+    bool monitorFollowsDefault() const;
+    // True once after Windows switched a "follow default" stream to another device.
+    bool consumeRerouted();
+    std::string formatReport() const;  // negotiated device formats (diagnostics)
+
+    bool start(const AudioConfig& cfg, std::string& error);
+    void stop();
+    bool running() const;
+    const AudioConfig& config() const;
+    std::string backendName() const;
+
+    void setParams(const VoiceParams& p);
+    void setUserF0(float hz);
+    void setMuted(bool m);
+    bool muted() const;
+    void setPttEnabled(bool e);
+    void setPttHeld(bool held);  // safe from any thread
+    void setMonitorVolume(float v);
+    Soundboard& soundboard();
+
+    void startCalibration(float voicedSeconds);
+    void cancelCalibration();
+    float calibrationProgress() const;
+    bool calibrating() const;
+    CalibrationResult calibrationResult() const;
+
+    MeterSnapshot meters() const;
+    // Copies up to maxN recent pitch values (10 ms each, oldest first). Returns count.
+    int pitchHistory(float* in, float* out, int maxN) const;
+    // True once after a device disappeared / stopped unexpectedly.
+    bool consumeDeviceLost();
+
+    // Diagnostics: record raw mic + output + per-frame analysis for `seconds`.
+    bool startDiagnostics(float seconds);
+    bool diagnosticsRunning() const;
+    float diagnosticsProgress() const;
+    bool takeDiagnostics(DiagCapture& out);  // true once, when a finished recording is available
+
+#ifdef QS_UI_PREVIEW
+    void setTestInput(const std::vector<float>& mono48k);  // replaces the microphone (tests only)
+#endif
+    struct Impl;
+
+private:
+    std::unique_ptr<Impl> d_;
+};
+
+}  // namespace qs

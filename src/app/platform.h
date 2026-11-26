@@ -1,0 +1,32 @@
+// Small OS helpers (Windows implementation, portable stubs elsewhere).
+#pragma once
+#include <string>
+
+namespace qs {
+
+std::wstring utf8ToWide(const std::string& s);
+std::string wideToUtf8(const std::wstring& s);
+
+std::string exeDirectory();           // UTF-8, no trailing separator
+std::string configDirectory();        // portable (next to exe) if writable, else %APPDATA%\QianSheng
+std::string joinPath(const std::string& a, const std::string& b);
+bool fileExists(const std::string& utf8Path);
+bool readFile(const std::string& utf8Path, std::string& out);
+bool writeFileAtomic(const std::string& utf8Path, const std::string& data);
+bool makeDirectory(const std::string& utf8Path);  // true if it exists afterwards
+
+void openUrl(const std::string& url);
+void openFolder(const std::string& utf8Path);
+// Native "open file" dialog for audio files. Returns false if cancelled.
+bool pickAudioFile(void* ownerHwnd, std::string& utf8Path);
+// Native "open/save" dialog for preset files (.json).
+bool pickJsonFile(void* ownerHwnd, bool save, std::string& utf8Path);
+
+// Start with Windows (HKCU Run key). The app is started with --minimized.
+bool autostartEnabled();
+void setAutostart(bool on);
+
+// Windows: is the microphone blocked for desktop apps in Privacy settings? (best effort)
+bool microphonePrivacyBlocked();
+
+}  // namespace qs

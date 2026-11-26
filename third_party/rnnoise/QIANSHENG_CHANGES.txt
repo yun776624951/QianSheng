@@ -1,0 +1,9 @@
+This is RNNoise v0.1.1 ("last classic version", https://github.com/xiph/rnnoise, BSD-3-Clause)
+with the model weights (src/rnn_data.c) included.
+
+Changes made for QianSheng (behaviour is bit-identical):
+  * src/pitch.c, src/celt_lpc.c: C99 variable-length arrays replaced by fixed-size
+    buffers so the code also compiles with MSVC.
+  * src/denoise.c: define M_PI when the compiler does not.
+  * Removed training/build helper files that are not needed (compile.sh, rnn_train.py,
+    rnn_reader.c).
