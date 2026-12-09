@@ -5,7 +5,7 @@
 # On non-Windows hosts only the DSP/config libraries and the tests are built (CI, sanitizers).
 cmake_minimum_required(VERSION 3.16)
 # The ONLY place the version is defined; version.h, the .rc and the manifest are generated from it.
-project(QianSheng VERSION 1.1.0 LANGUAGES C CXX)
+project(QianSheng VERSION 1.2.0 LANGUAGES C CXX)
 
 option(QS_BUILD_TESTS "Build the automated tests (ctest)" ON)
 

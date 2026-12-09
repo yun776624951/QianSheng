@@ -11,7 +11,7 @@
 - 首次启动有设置向导；自动检测虚拟声卡并给出每个软件的设置步骤
 - 中文 / English 界面，深色主题，支持高分屏
 
-> DSP 变声算法本身的延迟约 37 ms（含 AI 降噪），低延迟模式（关 AI 降噪）约 19 ms；整套处理只占一个 CPU 核心的 3% 左右。可选 RVC AI 声线使用独立的本地推理进程，默认 300 ms 音频块；在本机 RTX 4090 的测试模型上，客户端报告延迟约 546 ms（不含声卡和聊天软件缓冲），不能理解为 300 ms 端到端延迟。
+> DSP 变声算法本身的延迟约 37 ms（含 AI 降噪），低延迟模式（关 AI 降噪）约 19 ms；整套处理只占一个 CPU 核心的 3% 左右。可选 RVC AI 声线使用独立的本地推理进程；默认请求 300 ms 音频块，启动时自动实测并选用更小的块。本机 RTX 4090 上自动选 80 ms，客户端报告延迟约 202 ms（不含声卡和聊天软件缓冲）。
 
 ---
 
@@ -142,7 +142,7 @@ Windows 不允许普通程序“假装”成麦克风，所有电脑变声器都
 | 稳定性 | AddressSanitizer + UBSan 下跑完整界面与音频链路、ThreadSanitizer 下跑音频设备层，均无报错 |
 
 ### 可选的 AI 变声（RVC）
-需要更接近真人声线时，可在“AI 声线”页安装本地环境、导入或训练模型，再启用实时 AI 声线。默认音频块为 300 ms，实际端到端延迟还受模型、显存、块长、输出抖动缓冲、虚拟声卡和聊天软件影响；请以程序内测量值为准。模型加载、崩溃、超时或欠载时输出静音，绝不回退到原声。
+需要更接近真人声线时，可在“AI 声线”页安装本地环境、导入或训练模型，再启用实时 AI 声线。默认请求 300 ms 音频块，并让程序在加载时实测推理速度、自动选用更小的块（可在“延迟与稳定性”里关闭或手动指定）；实际端到端延迟还受模型、显存、块长、输出抖动缓冲、虚拟声卡和聊天软件影响；请以程序内测量值为准。模型加载、崩溃、超时或欠载时输出静音，绝不回退到原声。
 
 AI 推理在独立 Python 进程中运行，RVC 权重只通过 `weights_only=True` 加载；这不是完整沙箱，仍应只导入可信模型。安装过程会从 PyPI、PyTorch CUDA 索引和 Hugging Face 下载依赖与权重，运行时不要求账号，也不会上传麦克风或模型。CPU 模式可用但通常无法实时，推荐 NVIDIA 显卡。
 
@@ -160,7 +160,7 @@ third_party/  Dear ImGui、miniaudio、RNNoise(v0.1.1，已去掉 VLA 以支持 
 - **Visual Studio 2019/2022**（勾选“使用 C++ 的桌面开发”）+ CMake：双击 `build.bat`，或
   `cmake -S . -B build-msvc -A x64 && cmake --build build-msvc --config Release`。这是参考发布构建（CI 同样如此），额外启用了 `/DEPENDENTLOADFLAG:0x800`（只从 System32 加载 DLL）、`/guard:cf` 和 `/CETCOMPAT`。
 - **自动化测试**：`ctest --test-dir build-msvc -C Release --output-on-failure`。`tests/test_*.cpp` 每个文件都是独立程序，CMake 会自动收集；覆盖变调精度、恒等透明度与延迟、块大小无关性、全部预设、嗓音测量、损坏/恶意的设置与预设文件、测量线程交接、抖动缓冲长时仿真和 DLL 加载路径。非 Windows 平台只构建 DSP/设置库与测试（CI 在 Linux 上用 ASan/UBSan/TSan 跑）。
-- **AI Python 测试**：在 `ai/` 目录运行 `python -m unittest discover -s tests -v`。真实 worker 测试需额外设置 `QS_TEST_PYTHON`、`QS_TEST_REAL_MODEL`、`QS_TEST_AI_DIR` 和 `QIANSHENG_AI_ROOT`；未配置时 CTest 按跳过处理。
+- **AI Python 测试**：在 `ai/` 目录运行 `python -m unittest discover -s tests -v`。真实 worker 测试需额外设置 `QS_TEST_PYTHON`、`QS_TEST_REAL_MODEL`、`QS_TEST_AI_DIR` 和 `QIANSHENG_AI_ROOT`；未配置时 CTest 按跳过处理。它还可以用 `QS_TEST_AUTO_BLOCK=1`（自动选块）、`QS_TEST_BLOCK_MS`（指定块）和 `QS_TEST_SECONDS`（时长）做实时压力。
 - **版本号只在 `CMakeLists.txt` 的 `project(... VERSION x.y.z)` 定义**，`version.h`、资源文件和清单都由模板生成。
 - **在 Linux / macOS 上交叉编译**：`pip install ziglang`，然后 `./build_zig.sh`，输出 `build/win/QianSheng.exe`（不含上述 MSVC 链接加固）。
 - 离线试听任意预设：`tools/render.cpp`（见文件头注释）
@@ -168,6 +168,17 @@ third_party/  Dear ImGui、miniaudio、RNNoise(v0.1.1，已去掉 VLA 以支持 
 ---
 
 ## 六、更新记录
+
+**1.2.0**
+- 新增：AI 声线启动时自动选择块大小（默认开启）。加载阶段实测几个候选块，选出推理耗时余量充足的最小块；本机 RTX 4090 上默认请求的 300 ms 块会降到 80 ms，AI 延迟从约 544 ms 降到约 202 ms（10 分钟实时压力：0 次迟到、0 个丢弃采样）。手动选块即关闭自动。
+- 新增：AI 进程超过 2 秒没有应答时，界面显示“等待 AI 进程响应”；判定卡死的阈值从 15 秒改为 5 秒。
+- 修复：停止或切换 AI 声线时的等待缩短（进程礼貌退出 2 秒 → 0.5 秒，强制结束后的等待 5 秒 → 1 秒）。
+- 修复：离线转换在检索索引整行邻居缺失时不再产生 NaN（之前会静默输出整段静音），现在明确报错。
+- 修复：AI 客户端“只留最新块”丢弃的输入没有计入丢弃计数。
+- 修复：外部声线对象的生命周期：先读延迟再处理；程序退出时确保 AI 进程先于音频引擎结束。
+- 清理：删除从未接线的 DcBlocker；机器人音高右键恢复值与默认值一致（110 Hz）。
+- 依赖：Dear ImGui 钉到正式版 v1.93.1；新增 `third_party/VERSIONS.md`，记录每个依赖的上游提交与校验和。
+- 测试：透明度基线阈值 70 dB → 100 dB（实测 111 dB）；真实 worker 测试支持自动选块、指定块与自定义时长。
 
 **1.1.0**
 - 新增：可选本地 RVC AI 声线（测试版，默认关闭），包括环境安装/检查、模型导入、训练、离线转换、实时推理与诊断。
