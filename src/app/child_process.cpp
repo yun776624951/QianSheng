@@ -270,7 +270,7 @@ void ChildProcess::terminate() {
     Impl& d = *d_;
     if (d.job) TerminateJobObject(d.job, 1);
     else if (d.proc && WaitForSingleObject(d.proc, 0) == WAIT_TIMEOUT) TerminateProcess(d.proc, 1);
-    if (d.proc) WaitForSingleObject(d.proc, 5000);
+    if (d.proc) WaitForSingleObject(d.proc, 1000);
     d.joinReader();
 }
 

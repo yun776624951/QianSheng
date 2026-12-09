@@ -42,6 +42,7 @@ struct AiSettings {
     float indexRate = 0.3f;   // retrieval index strength (0..1)
     float rmsMix = 0.5f;      // loudness envelope: 0 = follow the input, 1 = the model's own
     int blockMs = 300;        // 40..500, multiple of 10 (latency vs. GPU load)
+    bool blockAuto = true;    // let the worker benchmark and pick a smaller block while it loads
     int crossfadeMs = 50;     // 10..200
     int extraMs = 1000;       // 0..3000: context the model sees before each block
     int f0Method = 0;         // 0 rmvpe

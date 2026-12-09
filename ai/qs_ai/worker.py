@@ -8,8 +8,11 @@ Usage::
 ``--config`` is a JSON object: inline when the argument starts with ``{``, otherwise the path of a
 UTF-8 JSON file. Fields: rvc_root, assets_root, model_path, index_path (may be empty), sample_rate
 (48000), block_ms, crossfade_ms, extra_ms; optional heartbeat_s (default 3, 0 = off), load_timeout_s
-(default 180, range 1..600; hard limit for imports, model/index loading and CUDA prewarm) and, for
---fake-engine only, fake_load_ms / fake_infer_ms (simulated blocking load / processing time).
+(default 180, range 1..600; hard limit for imports, model/index loading and CUDA prewarm), auto_block
+(default false: benchmark smaller blocks while loading and run the smallest one with enough
+headroom, reported as block_ms= in the ready text) and, for --fake-engine only, fake_load_ms /
+fake_infer_ms (simulated blocking load / processing time) and fake_block_ms (default 0 = report
+nothing; otherwise the block size the fake engine answers with).
 
 --fake-engine imports neither torch nor numpy and answers every request with the previous request's
 input (exactly one block of delay), so the C++ side can be tested without a GPU or a model.
@@ -46,7 +49,7 @@ validated before use; bounded model/index files and index reconstruction; an ind
 covers imports through CUDA warm-up; the faiss index is read through Python file I/O (non-ASCII paths);
 the input gate follows realtime_gui.py (the VST worker raised a shape error with the gate on) and keeps
 its RMS history current; RMS mixing has a +12 dB gain cap and final output limiting; non-finite model
-output is zeroed; --fake-engine.
+output is zeroed; --fake-engine; automatic block-size selection at load time.
 """
 
 from __future__ import annotations
@@ -68,7 +71,7 @@ import time
 import traceback
 import types
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
@@ -128,6 +131,14 @@ MAX_LOAD_TIMEOUT_S = 600.0
 MAX_RMS_GAIN_DB = 12.0
 MAX_RMS_GAIN = 10.0 ** (MAX_RMS_GAIN_DB / 20.0)
 RMS_FLOOR = 1e-12
+
+# ----------------------------------------------------------------------------- block-size selection
+BLOCK_STEPS = (60, 80, 100, 130, 160, 200, 250, 300)  # ms, block sizes that suit the RVC models
+BLOCK_RATIOS = (0.67, 0.43, 0.27, 0.2)  # target fractions of the requested block, largest first
+MAX_BLOCK_CANDIDATES = 5
+MIN_BLOCK_MS = 40.0  # nothing below this is worth benchmarking
+BLOCK_BUDGET = 0.25  # p95 inference time must stay below this fraction of the block
+BLOCK_SPIKE = 0.5  # the slowest block must stay below this fraction of the block
 
 # ----------------------------------------------------------------------------- Win32
 WAIT_OBJECT_0 = 0x00000000
@@ -293,8 +304,10 @@ class WorkerConfig:
     index_path: Optional[Path] = None
     heartbeat_s: float = 3.0
     load_timeout_s: float = DEFAULT_LOAD_TIMEOUT_S
+    auto_block: bool = False
     fake_load_ms: float = 0.0
     fake_infer_ms: float = 0.0
+    fake_block_ms: float = 0.0
 
     @property
     def zc(self) -> int:
@@ -323,6 +336,13 @@ def _number(raw: dict, key: str, lo: float, hi: float, default: Optional[float] 
     if not lo <= value <= hi:
         raise _invalid(f"'{key}' = {value:g} is outside {lo:g}..{hi:g}")
     return float(value)
+
+
+def _bool(raw: dict, key: str, default: bool = False) -> bool:
+    value = raw.get(key, default)
+    if not isinstance(value, bool):
+        raise _invalid(f"'{key}' must be true or false")
+    return value
 
 
 def _path(raw: dict, key: str, required: bool = True) -> Optional[Path]:
@@ -360,6 +380,10 @@ def parse_config(raw: Any, fake: bool) -> WorkerConfig:
         raise _invalid("'block_ms' must be a multiple of 10 ms")
     if int(round(block_ms / 10.0)) * (sample_rate // 100) > MAX_FRAMES:
         raise _invalid(f"'block_ms' = {block_ms:g} exceeds {MAX_FRAMES} frames")
+    fake_block_ms = _number(raw, "fake_block_ms", 0, 500, default=0.0)
+    if fake_block_ms and (fake_block_ms < MIN_BLOCK_MS
+                          or abs(fake_block_ms / 10.0 - round(fake_block_ms / 10.0)) > 1e-6):
+        raise _invalid("'fake_block_ms' must be 0 or a multiple of 10 ms between 40 and 500")
     values: dict[str, Any] = dict(
         sample_rate=sample_rate,
         block_ms=block_ms,
@@ -368,8 +392,10 @@ def parse_config(raw: Any, fake: bool) -> WorkerConfig:
         heartbeat_s=_number(raw, "heartbeat_s", 0, 3600, default=3.0),
         load_timeout_s=_number(raw, "load_timeout_s", MIN_LOAD_TIMEOUT_S, MAX_LOAD_TIMEOUT_S,
                                default=DEFAULT_LOAD_TIMEOUT_S),
+        auto_block=_bool(raw, "auto_block", False),
         fake_load_ms=_number(raw, "fake_load_ms", 0, 600000, default=0.0),
         fake_infer_ms=_number(raw, "fake_infer_ms", 0, 60000, default=0.0),
+        fake_block_ms=fake_block_ms,
     )
     if not fake:  # validate every path before the slow imports
         rvc_root = _path(raw, "rvc_root")
@@ -386,6 +412,57 @@ def parse_config(raw: Any, fake: bool) -> WorkerConfig:
         values.update(rvc_root=rvc_root, assets_root=assets_root, model_path=model_path,
                       index_path=_path(raw, "index_path", required=False))
     return WorkerConfig(**values)
+
+
+# ----------------------------------------------------------------------------- block-size selection
+def p95_index(count: int) -> int:
+    """Rank of the p95 sample in a sorted list; same rounding as the C++ side (10 samples: the max)."""
+    return min(count - 1, int(math.floor(0.95 * (count - 1) + 0.5)))
+
+
+def block_candidates(requested_ms: float) -> list[float]:
+    """The requested block first, then up to four smaller steps to benchmark, largest first.
+
+    Every ratio takes the largest step not above ratio * requested * 1.05; slots that no ratio
+    fills go to the largest remaining steps below the request (100 ms -> [100, 80, 60]).
+    """
+    picked = [float(requested_ms)]
+
+    def add(step: float) -> None:
+        if len(picked) < MAX_BLOCK_CANDIDATES and MIN_BLOCK_MS <= step < requested_ms and step not in picked:
+            picked.append(float(step))
+
+    for ratio in BLOCK_RATIOS:
+        limit = ratio * requested_ms * 1.05
+        step = max((s for s in BLOCK_STEPS if s <= limit), default=None)
+        if step is not None:
+            add(step)
+    for step in sorted(BLOCK_STEPS, reverse=True):
+        add(step)
+    return sorted(picked, reverse=True)
+
+
+def choose_block(requested_ms: float, samples: Sequence[tuple[float, float, float]],
+                 budget: float = BLOCK_BUDGET, spike: float = BLOCK_SPIKE) -> float:
+    """Smallest measured block whose p95 <= budget * block and max <= spike * block.
+
+    ``samples`` are ``(block_ms, p95_ms, max_ms)`` in measurement order. Unusable samples
+    (non-finite or negative values, a block outside 40..requested ms or not a multiple of 10 ms,
+    or max above 3 * p95) are ignored; without a passing sample the requested block is kept, so
+    the result never exceeds it.
+    """
+    best: Optional[float] = None
+    for block_ms, p95_ms, max_ms in samples:
+        if not all(math.isfinite(v) and v >= 0 for v in (block_ms, p95_ms, max_ms)):
+            continue
+        if (not MIN_BLOCK_MS <= block_ms <= requested_ms
+                or abs(block_ms / 10.0 - round(block_ms / 10.0)) > 1e-6):
+            continue
+        if max_ms > 3.0 * p95_ms:
+            continue
+        if p95_ms <= budget * block_ms and max_ms <= spike * block_ms:
+            best = block_ms if best is None else min(best, block_ms)
+    return float(requested_ms if best is None else best)
 
 
 # ----------------------------------------------------------------------------- per-request parameters
@@ -420,11 +497,14 @@ class FakeEngine:
     """Deterministic stand-in: each request returns the previous request's input (one block delay)."""
 
     def __init__(self, cfg: WorkerConfig, shm: SharedMemory) -> None:
-        self.block_frame = cfg.block_frame
+        # fake_block_ms lets the C++ side exercise another block size without a GPU or a model.
+        self.block_ms = cfg.fake_block_ms or cfg.block_ms
+        self.block_frame = int(round(self.block_ms / 10.0)) * cfg.zc
         self._mm = shm.mm
         self._nbytes = self.block_frame * 4
         self._previous = bytes(self._nbytes)
-        self._delay_ms = cfg.block_ms
+        self._delay_ms = self.block_ms
+        self._report_block = bool(cfg.fake_block_ms)
         self._infer_s = cfg.fake_infer_ms / 1000.0
         if cfg.fake_load_ms > 0:  # blocks the main thread like a real model load
             time.sleep(cfg.fake_load_ms / 1000.0)
@@ -437,7 +517,8 @@ class FakeEngine:
             time.sleep(self._infer_s)
 
     def ready_text(self) -> str:
-        return f"engine=fake device=cpu delay_ms={self._delay_ms:.0f}"
+        text = f"engine=fake device=cpu delay_ms={self._delay_ms:.0f}"
+        return f"{text} block_ms={self.block_ms:.0f}" if self._report_block else text
 
 
 @dataclass(frozen=True)
@@ -647,6 +728,7 @@ class RvcEngine:
             stage("load_index", "Loading the retrieval index")
             self.index_state = self._load_index(cfg.index_path)
 
+        self._tat = tat  # kept: the block benchmark rebuilds the stream for other block sizes
         self._init_stream(cfg, tat)
         self.input_view = np.ndarray((MAX_FRAMES,), dtype=np.float32, buffer=shm.mm, offset=INPUT_OFFSET)
         self.output_view = np.ndarray((MAX_FRAMES,), dtype=np.float32, buffer=shm.mm, offset=OUTPUT_OFFSET)
@@ -655,6 +737,27 @@ class RvcEngine:
         started = time.perf_counter()
         self.prewarm()
         log.info("prewarm %.2f s", time.perf_counter() - started)
+
+        candidates: list[float] = []
+        if cfg.auto_block:
+            stage("benchmark", "Choosing the block size")
+            candidates = block_candidates(cfg.block_ms)
+            started = time.perf_counter()
+            try:
+                chosen = choose_block(cfg.block_ms, self.benchmark_blocks(cfg, self._tat, candidates))
+            except Exception as exc:  # a failed benchmark must never keep the worker from starting
+                log.warning("block benchmark failed (%s: %s); keeping the requested block",
+                            type(exc).__name__, exc)
+                chosen = float(cfg.block_ms)
+                self._init_stream(cfg, self._tat)  # the benchmark may have left another shape behind
+            log.info("block benchmark %.2f s", time.perf_counter() - started)
+            if chosen != self.block_ms:  # the stream still has the shape of the last measured block
+                self._init_stream(replace(cfg, block_ms=chosen), self._tat)
+            self.reset()
+            self.prewarm()
+            self.block_ms = float(chosen)
+        log.info("block size: requested %.0f ms, candidates %s, chosen %.0f ms",
+                 cfg.block_ms, candidates or [self.block_ms], self.block_ms)
 
     def _load_index(self, path: Path) -> str:
         """Attach a faiss index to the RVC object; problems disable retrieval instead of failing."""
@@ -677,6 +780,7 @@ class RvcEngine:
 
     def _init_stream(self, cfg: WorkerConfig, tat: Any) -> None:
         torch, np, device = self.torch, self.np, self.device
+        self.block_ms = float(cfg.block_ms)  # the shape this stream is built for
         self.sample_rate = cfg.sample_rate
         self.zc = zc = cfg.zc
         self.block_frame = cfg.block_frame
@@ -717,6 +821,57 @@ class RvcEngine:
         self.sola_buffer.zero_()
         self.rvc.cache_pitch.zero_()
         self.rvc.cache_pitchf.zero_()
+
+    def benchmark_blocks(self, cfg: WorkerConfig, tat: Any, candidates: Sequence[float], timed: int = 10,
+                         per_candidate_budget_s: float = 2.0,
+                         total_budget_s: float = 12.0) -> list[tuple[float, float, float]]:
+        """Measure the candidates in order and return [(block_ms, p95_ms, max_ms)] of the timed blocks.
+
+        The first block of a shape pays for the CUDA graph capture and is not timed. The loop stops
+        at the first candidate that misses BLOCK_BUDGET / BLOCK_SPIKE (its sample is kept), when a
+        candidate cannot deliver four samples within per_candidate_budget_s, when the total budget
+        runs out (a half-measured candidate is dropped), or when process() raises.
+        """
+        np = self.np
+        params = Params(gate_db=-60.0, rms_mix=0.5, index_rate=0.5 if self.index_state == "1" else 0.0)
+        timed = max(1, int(timed))
+        results: list[tuple[float, float, float]] = []
+        started = time.perf_counter()
+        for candidate in candidates:
+            block_ms = float(candidate)
+            if time.perf_counter() - started > total_budget_s:
+                log.info("block benchmark: total budget of %.1f s reached before %.0f ms",
+                         total_budget_s, block_ms)
+                break
+            try:
+                self._init_stream(replace(cfg, block_ms=block_ms), tat)
+                self.reset()
+                phase = np.arange(self.block_frame, dtype=np.float32)
+                probe = (0.05 * np.sin(2 * np.pi * 220.0 * phase / self.sample_rate)).astype(np.float32)
+                candidate_started = time.perf_counter()
+                self.process(probe, params)  # first block of this shape: CUDA graph capture, not timed
+                durations: list[float] = []
+                while len(durations) < timed:
+                    block_started = time.perf_counter()
+                    self.process(probe, params)
+                    durations.append((time.perf_counter() - block_started) * 1000.0)
+                    if len(durations) < 4 and time.perf_counter() - candidate_started > per_candidate_budget_s:
+                        log.warning("block benchmark: %.0f ms is too slow to measure; stopping", block_ms)
+                        return results
+                    if time.perf_counter() - started > total_budget_s:
+                        log.info("block benchmark: total budget of %.1f s reached during %.0f ms",
+                                 total_budget_s, block_ms)
+                        return results
+            except Exception:
+                log.warning("block benchmark: %.0f ms failed; stopping", block_ms, exc_info=True)
+                return results
+            durations.sort()
+            p95_ms, max_ms = durations[p95_index(len(durations))], durations[-1]
+            results.append((block_ms, p95_ms, max_ms))
+            log.info("block benchmark: %.0f ms p95 %.1f max %.1f ms", block_ms, p95_ms, max_ms)
+            if not (p95_ms <= BLOCK_BUDGET * block_ms and max_ms <= BLOCK_SPIKE * block_ms):
+                break  # a smaller block has even less time per block: nothing below it can pass
+        return results
 
     def prewarm(self) -> None:
         """Capture the CUDA graphs (gate off and on) and the F0/index paths, then clear all state."""
@@ -838,7 +993,7 @@ class RvcEngine:
         delay_ms = 1000.0 * (self.crossfade_frame + self.sola_search_frame) / self.sample_rate
         return (f"engine=rvc device={self.device} half={int(self.is_half)} version={self.model.version} "
                 f"tgt_sr={self.model.sample_rate} f0={self.model.f0} index={self.index_state} "
-                f"crossfade_ms={crossfade_ms:.0f} delay_ms={delay_ms:.0f}")
+                f"crossfade_ms={crossfade_ms:.0f} delay_ms={delay_ms:.0f} block_ms={self.block_ms:.0f}")
 
 
 # ----------------------------------------------------------------------------- lifetime
@@ -963,7 +1118,7 @@ class TimingLog:
 def serve(shm: SharedMemory, request: WinEvent, response: WinEvent, engine: Any, cfg: WorkerConfig,
           watchdog: Watchdog) -> int:
     watchdog.serving.set()
-    timing = TimingLog(cfg.block_ms)
+    timing = TimingLog(engine.block_ms)  # the benchmark may have picked another block
     last_request = time.monotonic()
     while True:
         result = request.wait(SERVE_POLL_MS)

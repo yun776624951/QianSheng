@@ -99,7 +99,8 @@ constexpr int kMarginStep = 480;              // +10 ms of output headroom after
 constexpr long long kTrimWindow = 2 * kFs;    // latency trimming looks at 2 s of playback
 constexpr long long kTrimMin = 480;           // ... and only removes more than 10 ms
 constexpr unsigned kHeartbeatMs = 1000;       // idle heartbeat (the worker gives up after 3 s)
-constexpr unsigned long long kHangMs = 15000; // no answer for this long: the worker is stuck
+constexpr unsigned long long kStallMs = 2000;  // no answer for this long: the UI shows "waiting"
+constexpr unsigned long long kHangMs = 15000;  // fallback until the block is known (see Impl::hangMs)
 
 std::atomic<unsigned> gInstance{0};
 
@@ -153,12 +154,30 @@ double parseDelayMs(const std::string& text) {
     return (end != text.c_str() + p + 9 && std::isfinite(v) && v >= 0.0 && v < 5000.0) ? v : -1.0;
 }
 
+// "block_ms=<int>" at the end of the worker's ready text: the block it settled on, -1 if absent or
+// unusable. The worker rejects a request whose frame count differs from its block, so the client
+// may only adopt a value that still fits the request it made.
+int parseBlockMs(const std::string& text, int maxMs) {
+    const size_t p = text.find("block_ms=");
+    if (p == std::string::npos) return -1;
+    const char* s = text.c_str() + p + 9;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (end == s || *s < '0' || *s > '9') return -1;                  // no plain integer
+    if (*end != '\0' && *end != ' ') return -1;                       // ... or something follows it
+    if (v < 40 || v > maxMs || v % 10 != 0) return -1;
+    return (int)v;
+}
+
 }  // namespace
 
 struct AiVoiceClient::Impl {
     // ---- set by start(), constant while running
     AiWorkerConfig cfg;
-    int block = 4800;
+    // The worker may settle on a smaller block while it loads and says so in its ready text, so the
+    // value is shared: the client thread adopts it, the audio thread notices it in process().
+    std::atomic<int> block{4800};
+    unsigned long long hangMs = kHangMs;  // no answer for this long: the worker is stuck (set at ready)
     int algDelay = 0;  // worker delay beyond the block buffering, samples
     std::wstring logPath;
     unsigned long long startTick = 0;
@@ -177,6 +196,7 @@ struct AiVoiceClient::Impl {
     // ---- audio thread only
     enum class Play { Waiting, Countdown, Playing };
     Play play = Play::Waiting;
+    int blockSeen = 0;  // the block the margin below was derived from
     int margin = 0, countdown = 0;
     long long troughMin = LLONG_MAX, windowLeft = kTrimWindow;
 
@@ -207,6 +227,7 @@ struct AiVoiceClient::Impl {
         st.state = s;
         st.text = text;
         st.errorCode = s == AiState::Error ? codeOf(text) : std::string();
+        st.stalled = false;  // a new state ends the "waiting for the worker" hint (fail(), start())
     }
 
     void fail(const std::string& text) {
@@ -218,7 +239,8 @@ struct AiVoiceClient::Impl {
 
     void publishLatency() {
         const int infer = (int)std::lround(inferEma * (kFs / 1000.0f));
-        latencyPub.store(block + marginPub.load(std::memory_order_relaxed) + infer + algDelay, std::memory_order_relaxed);
+        latencyPub.store(block.load(std::memory_order_acquire) + marginPub.load(std::memory_order_relaxed) + infer + algDelay,
+                         std::memory_order_relaxed);
     }
 
     void discardInput() { inRing.consume(inRing.available()); }
@@ -244,20 +266,34 @@ struct AiVoiceClient::Impl {
         SetEvent(reqEv);
         const unsigned long long t0 = GetTickCount64();
         HANDLE w3[3] = {respEv, stopEv, (HANDLE)child.handle()};
-        bool slowCounted = false;
+        // slow = the answer took longer than the block it was asked for (the block in use, which
+        // may be smaller than the requested one)
+        const unsigned long long slowMs = frames / (kFs / 1000);
+        bool slowCounted = false, stalledSet = false;
         for (;;) {
             const DWORD w = WaitForMultipleObjects(3, w3, FALSE, 50);
-            if (hdr.u32(oRespSeq) == seq) return Xr::Ok;
+            if (hdr.u32(oRespSeq) == seq) {
+                if (stalledSet) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    st.stalled = false;
+                }
+                return Xr::Ok;
+            }
             if (w == WAIT_OBJECT_0 + 1) return Xr::Stop;
             if (w == WAIT_OBJECT_0 + 2) return Xr::Exited;
             if (hdr.i32(oState) == kStError) return Xr::Error;
             const unsigned long long waited = GetTickCount64() - t0;
-            if (frames && !slowCounted && waited > (unsigned long long)cfg.blockMs) {
+            if (frames && !slowCounted && waited > slowMs) {
                 slowCounted = true;
                 std::lock_guard<std::mutex> lk(mu);
                 ++st.slow;
             }
-            if (waited > kHangMs) return Xr::Hung;
+            if (!stalledSet && waited > kStallMs) {
+                stalledSet = true;
+                std::lock_guard<std::mutex> lk(mu);
+                st.stalled = true;
+            }
+            if (waited > hangMs) return Xr::Hung;
         }
     }
 
@@ -281,18 +317,30 @@ struct AiVoiceClient::Impl {
 
     void onReady() {
         const std::string text = hdr.text();
+        // The worker may have settled on a smaller block while loading. It refuses a request whose
+        // frame count differs from its own, so the choice is adopted here, before the first exchange
+        // (the output ring is still empty and playback is waiting).
+        const int chosen = parseBlockMs(text, cfg.blockMs);
+        if (chosen > 0) block.store(chosen * (kFs / 1000), std::memory_order_release);
+        const int blockMsNow = chosen > 0 ? chosen : cfg.blockMs;
+        hangMs = std::max<unsigned long long>(5000, 8ull * (unsigned long long)blockMsNow);
         double ms = parseDelayMs(text);
-        if (ms < 0.0) ms = cfg.fakeEngine ? cfg.blockMs : std::min(cfg.crossfadeMs, 40) + 10;
+        if (ms < 0.0) ms = cfg.fakeEngine ? blockMsNow : std::min(cfg.crossfadeMs, 40) + 10;
         algDelay = (int)std::lround(ms * (kFs / 1000.0));
-        publishLatency();
         {
             std::lock_guard<std::mutex> lk(mu);
             st.state = AiState::Ready;
             st.text = text;
             st.errorCode.clear();
             st.loadSeconds = (float)(GetTickCount64() - startTick) / 1000.0f;
+            if (chosen > 0) st.blockMs = chosen;
         }
+        publishLatency();
         logLine("ready: " + text);
+    }
+
+    std::string hungText() const {
+        return "worker_hung: the AI worker did not answer for " + std::to_string(hangMs / 1000) + " s";
     }
 
     void workerExited() {
@@ -334,20 +382,27 @@ struct AiVoiceClient::Impl {
                 ready = true;
                 lastReq = GetTickCount64();
             }
-            while (inRing.available() >= (size_t)block) {
+            // One read per round: what is read, exchanged and written back is one and the same block
+            // (the worker rejects anything else), even if it were to change meanwhile.
+            const int blk = block.load(std::memory_order_acquire);
+            while (inRing.available() >= (size_t)blk) {
                 const size_t avail = inRing.available();
-                if (avail > (size_t)block * 3) inRing.consume(avail - (size_t)block);  // after a stall: only the newest block
-                inRing.read(hdr.input(), (size_t)block);
-                const Xr r = exchange((uint32_t)block);
+                if (avail > (size_t)blk * 3) {  // after a stall: only the newest block
+                    const size_t skip = avail - (size_t)blk;
+                    inRing.consume(skip);
+                    dropped.fetch_add(skip, std::memory_order_relaxed);
+                }
+                inRing.read(hdr.input(), (size_t)blk);
+                const Xr r = exchange((uint32_t)blk);
                 if (r == Xr::Stop) return;
                 if (r == Xr::Exited) { workerExited(); return; }
                 if (r == Xr::Error) { fail(hdr.text()); break; }
                 if (r == Xr::Hung) {
-                    fail("worker_hung: the AI worker did not answer for 15 s");
+                    fail(hungText());
                     return;
                 }
                 if (!active.load(std::memory_order_acquire)) return;
-                outRing.write(hdr.output(), (size_t)block);
+                outRing.write(hdr.output(), (size_t)blk);
                 onBlockDone();
                 lastReq = GetTickCount64();
             }
@@ -356,7 +411,7 @@ struct AiVoiceClient::Impl {
                 if (r == Xr::Stop) return;
                 if (r == Xr::Exited) { workerExited(); return; }
                 if (r == Xr::Hung) {
-                    fail("worker_hung: the AI worker did not answer for 15 s");
+                    fail(hungText());
                     return;
                 }
                 if (!active.load(std::memory_order_acquire)) return;
@@ -373,7 +428,7 @@ struct AiVoiceClient::Impl {
             sanitize(dst, (int)got);
             zero(dst + got, m - (int)got);
             late.fetch_add(1, std::memory_order_relaxed);
-            margin = std::min(margin + kMarginStep, block);
+            margin = std::min(margin + kMarginStep, blockSeen);
             marginPub.store(margin, std::memory_order_relaxed);
             play = Play::Waiting;
             return;
@@ -406,7 +461,7 @@ struct AiVoiceClient::Impl {
     void render(float* out, int n) {
         int off = 0;
         if (play == Play::Waiting) {
-            if (outRing.available() < (size_t)block) { zero(out, n); return; }
+            if (outRing.available() < (size_t)blockSeen) { zero(out, n); return; }
             play = Play::Countdown;  // start one margin late: room for slower blocks
             countdown = margin;
         }
@@ -457,12 +512,16 @@ bool AiVoiceClient::start(const AiWorkerConfig& cfgIn, std::string* error) {
     if (!cfg.fakeEngine && GetFileAttributesW(cfg.modelPath.c_str()) == INVALID_FILE_ATTRIBUTES)
         return fail("model file not found: " + wideToUtf8(cfg.modelPath));
     d.cfg = cfg;
-    d.block = cfg.blockMs * (kFs / 1000);
-    d.algDelay = cfg.fakeEngine ? d.block : (std::min(cfg.crossfadeMs, 40) + 10) * (kFs / 1000);
-    d.inRing.init((size_t)d.block * 4 + 16384);
-    d.outRing.init((size_t)d.block * 4 + 16384);
+    // The rings are sized for the requested block: the worker only ever picks a smaller one.
+    const int blk = cfg.blockMs * (kFs / 1000);
+    d.block.store(blk, std::memory_order_release);
+    d.hangMs = std::max<unsigned long long>(5000, 8ull * (unsigned long long)cfg.blockMs);
+    d.algDelay = cfg.fakeEngine ? blk : (std::min(cfg.crossfadeMs, 40) + 10) * (kFs / 1000);
+    d.inRing.init((size_t)blk * 4 + 16384);
+    d.outRing.init((size_t)blk * 4 + 16384);
     d.play = Impl::Play::Waiting;
-    d.margin = std::min(d.block, std::max(d.block / 2, 960));
+    d.blockSeen = blk;
+    d.margin = std::min(blk, std::max(blk / 2, 960));
     d.marginPub.store(d.margin);
     d.countdown = 0;
     d.dropped.store(0);
@@ -518,9 +577,12 @@ bool AiVoiceClient::start(const AiWorkerConfig& cfgIn, std::string* error) {
         j["crossfade_ms"] = cfg.crossfadeMs;
         j["extra_ms"] = cfg.extraMs;
         j["heartbeat_s"] = cfg.heartbeatS;
+        j["auto_block"] = cfg.autoBlock;
         if (cfg.fakeEngine) {
             j["fake_load_ms"] = cfg.fakeLoadMs;
             j["fake_infer_ms"] = cfg.fakeInferMs;
+            // only a value the worker accepts is passed on; anything else means "do not report"
+            if (cfg.fakeBlockMs >= 40 && cfg.fakeBlockMs <= 500 && cfg.fakeBlockMs % 10 == 0) j["fake_block_ms"] = cfg.fakeBlockMs;
         }
         json = j.dump(2);
     } catch (...) {
@@ -561,9 +623,11 @@ bool AiVoiceClient::start(const AiWorkerConfig& cfgIn, std::string* error) {
 
 void AiVoiceClient::stop() {
     Impl& d = *d_;
-    // 1. the audio thread stops touching the rings (it gets silence from now on)
+    // 1. the audio thread stops touching the rings (it gets silence from now on); a callback that
+    //    is already running finishes within a chunk, so the wait is capped
     d.active.store(false);
-    while (d.busy.load()) std::this_thread::yield();
+    const unsigned long long busyT0 = GetTickCount64();
+    while (d.busy.load() && GetTickCount64() - busyT0 < 200) std::this_thread::yield();
     // 2. the client thread
     if (d.thread.joinable()) {
         SetEvent(d.stopEv);
@@ -575,7 +639,7 @@ void AiVoiceClient::stop() {
             d.hdr.setI32(oState, kStStop);
             SetEvent(d.reqEv);
         }
-        if (!d.child.wait(2000)) d.logLine("worker did not stop within 2 s; terminated");
+        if (!d.child.wait(500)) d.logLine("worker did not stop within 0.5 s; terminated");  // the Job Object ends it
         d.child.close();
     }
     d.closeHandles();
@@ -619,9 +683,19 @@ void AiVoiceClient::process(const float* in, float* out, int n) noexcept {
         zero(out, n);
         return;
     }
+    const int b = d.block.load(std::memory_order_acquire);
+    if (b != d.blockSeen) {
+        // The worker settled on another block while it was loading (before the first exchange, so
+        // the output ring is empty and nothing is playing): derive the headroom for it.
+        d.blockSeen = b;
+        d.margin = std::min(b, std::max(b / 2, 960));
+        d.marginPub.store(d.margin, std::memory_order_relaxed);
+        d.play = Impl::Play::Waiting;
+        d.countdown = 0;
+    }
     const size_t lost = d.inRing.write(in, (size_t)n);
     if (lost) d.dropped.fetch_add(lost, std::memory_order_relaxed);
-    if (d.inRing.used() >= (size_t)d.block) SetEvent(d.dataEv);  // wakes the client thread; never blocks
+    if (d.inRing.used() >= (size_t)d.blockSeen) SetEvent(d.dataEv);  // wakes the client thread; never blocks
     d.render(out, n);
     if (!d.active.load(std::memory_order_acquire)) zero(out, n);
     d.busy.store(false);

@@ -34,9 +34,12 @@ from qs_ai.worker import (
     RvcEngine,
     WorkerConfig,
     WorkerError,
+    block_candidates,
     check_file_size,
+    choose_block,
     inspect_model,
     limit_output_sample,
+    p95_index,
     parse_config,
     rms_mix_gain,
 )
@@ -897,6 +900,260 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(out[12], 0.0)
         expected = (0.9 * cents_mapping[100] + 0.3 * cents_mapping[101] + sum(sal[5, 96:105] * cents_mapping[96:105]) - (0.9 * cents_mapping[100] + 0.3 * cents_mapping[101])) / np.sum(sal[5, 96:105])
         self.assertAlmostEqual(float(out[5]), float(expected), places=4)
+
+
+class BlockSelectionTests(unittest.TestCase):
+    """qs_ai.worker: automatic block-size selection (pure functions, config, ready text)."""
+
+    def config(self):
+        return {"sample_rate": 48000, "block_ms": 300, "crossfade_ms": 50, "extra_ms": 1000}
+
+    def test_block_candidates(self):
+        for requested, expected in (
+            (300, [300, 200, 130, 80, 60]),
+            (100, [100, 80, 60]),
+            (60, [60]),
+            (500, [500, 300, 200, 130, 100]),
+            (150, [150, 130, 100, 80, 60]),
+        ):
+            with self.subTest(requested=requested):
+                self.assertEqual(block_candidates(requested), expected)
+
+    def test_block_candidates_stay_below_the_request(self):
+        for requested in (40, 60, 70, 100, 130, 160, 200, 300, 500, 1000):
+            with self.subTest(requested=requested):
+                candidates = block_candidates(requested)
+                self.assertEqual(candidates[0], requested)
+                self.assertEqual(candidates, sorted(candidates, reverse=True))
+                self.assertLessEqual(len(candidates), 5)
+                self.assertEqual(len(set(candidates)), len(candidates))
+                for candidate in candidates[1:]:
+                    self.assertGreaterEqual(candidate, 40)
+                    self.assertLess(candidate, requested)
+
+    def test_p95_index_matches_the_cpp_rounding(self):
+        for count, index in ((1, 0), (2, 1), (3, 2), (4, 3), (5, 4), (10, 9), (20, 18), (100, 94), (1000, 949)):
+            with self.subTest(count=count):
+                self.assertEqual(p95_index(count), index)
+
+    def test_choose_block_takes_the_smallest_passing_block(self):
+        samples = [(300, 32.5, 40.0), (200, 17.0, 20.0), (130, 16.5, 18.0), (80, 16.0, 17.0), (60, 16.5, 17.0)]
+        self.assertEqual(choose_block(300, samples), 80)
+        self.assertEqual(choose_block(300, list(reversed(samples))), 80)  # measurement order is irrelevant
+
+    def test_choose_block_keeps_the_request_when_nothing_passes(self):
+        samples = [(300, 90.0, 120.0), (200, 60.0, 80.0), (130, 40.0, 50.0)]
+        self.assertEqual(choose_block(300, samples), 300)
+        self.assertEqual(choose_block(300, []), 300)
+        self.assertEqual(choose_block(300, [(200, 10.0, 12.0)]), 200)  # a smaller passing block still wins
+
+    def test_choose_block_discards_unusable_samples(self):
+        passing = (200, 20.0, 25.0)
+        unusable = (
+            (60, float("nan"), 6.0),
+            (60, 5.0, float("inf")),
+            (60, 5.0, float("nan")),
+            (float("nan"), 5.0, 6.0),
+            (60, -5.0, 6.0),
+            (60, 5.0, -6.0),
+            (75, 5.0, 6.0),  # not a multiple of 10 ms
+            (30, 5.0, 6.0),  # below 40 ms
+            (400, 5.0, 6.0),  # above the requested block
+            (60, 5.0, 16.0),  # max > 3 * p95
+        )
+        for sample in unusable:
+            with self.subTest(sample=sample):
+                self.assertEqual(choose_block(300, [passing, sample]), 200)
+                self.assertEqual(choose_block(300, [sample]), 300)
+
+    def test_choose_block_accepts_exact_boundaries(self):
+        passing = (300, 75.0, 150.0)  # p95 == 0.25 * block and max == 0.5 * block
+        self.assertEqual(choose_block(300, [passing, (100, 25.0, 50.0)]), 100)
+        self.assertEqual(choose_block(300, [passing, (100, 25.0001, 50.0)]), 300)
+        self.assertEqual(choose_block(300, [passing, (100, 25.0, 50.0001)]), 300)
+        self.assertEqual(choose_block(300, [passing, (100, 10.0, 30.0)]), 100)  # max == 3 * p95 is usable
+        self.assertEqual(choose_block(300, [passing, (100, 10.0, 30.0001)]), 300)  # max > 3 * p95 is not
+
+    def test_choose_block_never_returns_more_than_the_request(self):
+        for requested in (30, 50, 60, 300):
+            for samples in ([], [(400, 10.0, 12.0), (500, 10.0, 12.0)], [(60, 1.0, 1.0)], [(300, 1.0, 1.0)]):
+                with self.subTest(requested=requested, samples=samples):
+                    self.assertLessEqual(choose_block(requested, samples), requested)
+
+    def test_auto_block_config(self):
+        self.assertFalse(parse_config(self.config(), fake=True).auto_block)
+        self.assertTrue(parse_config({**self.config(), "auto_block": True}, fake=True).auto_block)
+        self.assertFalse(parse_config({**self.config(), "auto_block": False}, fake=True).auto_block)
+        for value in (1, 0, "true", None, [], {}):
+            with self.subTest(value=value), self.assertRaises(WorkerError) as caught:
+                parse_config({**self.config(), "auto_block": value}, fake=True)
+            self.assertEqual(caught.exception.code, "config_invalid")
+
+    def test_fake_block_ms_config(self):
+        self.assertEqual(parse_config(self.config(), fake=True).fake_block_ms, 0.0)
+        for value in (40, 100, 120.0, 500):
+            with self.subTest(valid=value):
+                cfg = parse_config({**self.config(), "fake_block_ms": value}, fake=True)
+                self.assertEqual(cfg.fake_block_ms, float(value))
+        for value in (30, 45, 510, -10, True, "100", float("nan"), None):
+            with self.subTest(invalid=value), self.assertRaises(WorkerError) as caught:
+                parse_config({**self.config(), "fake_block_ms": value}, fake=True)
+            self.assertEqual(caught.exception.code, "config_invalid")
+
+    def test_fake_engine_uses_and_reports_fake_block_ms(self):
+        mm = bytearray(4096 + 2 * 131072 * 4)
+        shm = type("Shm", (), {"mm": mm})()
+        default = FakeEngine(parse_config(self.config(), fake=True), shm)
+        self.assertEqual(default.block_ms, 300.0)
+        self.assertEqual(default.ready_text(), "engine=fake device=cpu delay_ms=300")
+        engine = FakeEngine(parse_config({**self.config(), "fake_block_ms": 120}, fake=True), shm)
+        self.assertEqual(engine.block_ms, 120.0)
+        self.assertEqual(engine.block_frame, 5760)
+        self.assertEqual(engine.ready_text(), "engine=fake device=cpu delay_ms=120 block_ms=120")
+        first = struct.pack("<5760f", *([0.25] * 5760))
+        second = struct.pack("<5760f", *([-0.5] * 5760))
+        mm[INPUT_OFFSET:INPUT_OFFSET + len(first)] = first
+        engine.process_block(Params())
+        self.assertEqual(mm[OUTPUT_OFFSET:OUTPUT_OFFSET + len(first)], bytes(len(first)))
+        mm[INPUT_OFFSET:INPUT_OFFSET + len(second)] = second
+        engine.process_block(Params())
+        self.assertEqual(mm[OUTPUT_OFFSET:OUTPUT_OFFSET + len(second)], first)
+
+    def test_ready_text_reports_the_running_block(self):
+        engine = RvcEngine.__new__(RvcEngine)
+        engine.device, engine.is_half, engine.index_state = "cuda:0", True, "1"
+        engine.model = types.SimpleNamespace(version="v2", sample_rate=48000, f0=1)
+        engine.sample_rate = 48000
+        engine.sola_buffer_frame, engine.crossfade_frame, engine.sola_search_frame = 1920, 2400, 480
+        engine.block_ms = 80.0
+        text = engine.ready_text()
+        self.assertTrue(text.endswith("crossfade_ms=40 delay_ms=60 block_ms=80"), text)
+
+
+class BlockBenchmarkTests(unittest.TestCase):
+    """RvcEngine.benchmark_blocks on a stubbed engine; the fake clock only advances inside process()."""
+
+    def stub_engine(self, script, index_state="1"):
+        """script: {block_ms: (warmup_s, timed_s_or_list, raise_at_call_or_None)}."""
+        try:
+            import numpy as np
+        except ImportError as exc:
+            self.skipTest(f"numpy unavailable: {exc}")
+        clock = types.SimpleNamespace(now=0.0)
+        engine = RvcEngine.__new__(RvcEngine)
+        engine.np, engine.sample_rate, engine.index_state = np, 48000, index_state
+        engine.inits, engine.calls, engine.probes = [], {}, []
+        engine.reset = mock.Mock()
+
+        def init_stream(cfg, tat):
+            engine.inits.append((cfg.block_ms, tat))
+            engine.block_ms, engine.block_frame = cfg.block_ms, cfg.block_frame
+
+        def process(probe, params):
+            engine.calls[engine.block_ms] = engine.calls.get(engine.block_ms, 0) + 1
+            engine.probes.append((probe, params))
+            call = engine.calls[engine.block_ms]
+            warmup, timed, raise_at = script[engine.block_ms]
+            clock.now += warmup if call == 1 else timed[call - 2] if isinstance(timed, (list, tuple)) else timed
+            if raise_at == call:
+                raise RuntimeError("simulated process failure")
+            return probe
+
+        engine._init_stream, engine.process = init_stream, process
+        return engine, clock
+
+    def run_benchmark(self, engine, clock, candidates, **kwargs):
+        cfg = parse_config({"sample_rate": 48000, "block_ms": 300, "crossfade_ms": 50, "extra_ms": 1000},
+                           fake=True)
+        with mock.patch.object(worker.time, "perf_counter", lambda: clock.now):
+            return RvcEngine.benchmark_blocks(engine, cfg, "tat", candidates, **kwargs)
+
+    def test_first_block_of_each_shape_is_not_timed(self):
+        engine, clock = self.stub_engine({300: (1.0, 0.0625, None)})
+        results = self.run_benchmark(engine, clock, [300], timed=4)
+        self.assertEqual(results, [(300.0, 62.5, 62.5)])  # the 1 s graph capture is not part of the sample
+        self.assertEqual(engine.calls, {300.0: 5})  # one warm-up block plus four timed blocks
+        self.assertEqual(engine.inits, [(300.0, "tat")])
+        self.assertEqual(engine.reset.call_count, 1)
+        np = engine.np
+        probe, params = engine.probes[0]
+        self.assertEqual(probe.dtype, np.float32)
+        self.assertEqual(probe.shape, (14400,))
+        expected = (0.05 * np.sin(2 * np.pi * 220.0 * np.arange(14400, dtype=np.float32) / 48000)).astype(np.float32)
+        np.testing.assert_array_equal(probe, expected)  # exactly the prewarm probe
+        self.assertEqual(params, Params(gate_db=-60.0, rms_mix=0.5, index_rate=0.5))
+
+    def test_index_rate_follows_the_index_state(self):
+        engine, clock = self.stub_engine({300: (1.0, 0.0625, None)}, index_state="0")
+        self.run_benchmark(engine, clock, [300], timed=4)
+        self.assertEqual(engine.probes[0][1], Params(gate_db=-60.0, rms_mix=0.5, index_rate=0.0))
+
+    def test_stops_at_the_first_candidate_that_misses_the_budget(self):
+        engine, clock = self.stub_engine({
+            300: (0.25, 0.0625, None),
+            200: (0.25, 0.03125, None),
+            130: (0.25, 0.0625, None),  # 62.5 ms > 0.25 * 130 ms
+            80: (0.25, 0.0625, None),
+        })
+        results = self.run_benchmark(engine, clock, [300, 200, 130, 80], timed=4)
+        self.assertEqual(results, [(300.0, 62.5, 62.5), (200.0, 31.25, 31.25), (130.0, 62.5, 62.5)])
+        self.assertEqual([block for block, _ in engine.inits], [300.0, 200.0, 130.0])
+        self.assertEqual(sorted(engine.calls), [130.0, 200.0, 300.0])
+        self.assertEqual(choose_block(300, results), 200)
+
+    def test_p95_and_max_come_from_the_timed_blocks(self):
+        engine, clock = self.stub_engine({100: (0.25, [0.0078125] * 19 + [0.015625], None)})
+        results = self.run_benchmark(engine, clock, [100], timed=20)
+        self.assertEqual(results, [(100.0, 7.8125, 15.625)])  # p95 rank 18 of 20, max keeps the spike
+        self.assertEqual(choose_block(300, results), 100.0)
+
+    def test_exception_returns_what_was_collected(self):
+        engine, clock = self.stub_engine({300: (0.25, 0.0625, None), 200: (0.25, 0.03125, 2)})
+        with self.assertLogs("qs_ai.worker", level="WARNING"):
+            results = self.run_benchmark(engine, clock, [300, 200, 130], timed=4)
+        self.assertEqual(results, [(300.0, 62.5, 62.5)])
+        self.assertEqual([block for block, _ in engine.inits], [300.0, 200.0])
+
+    def test_slow_candidate_without_four_samples_is_dropped(self):
+        engine, clock = self.stub_engine({300: (0.25, 0.0625, None), 200: (0.5, 0.75, None)})
+        with self.assertLogs("qs_ai.worker", level="WARNING"):
+            results = self.run_benchmark(engine, clock, [300, 200], timed=4)
+        self.assertEqual(results, [(300.0, 62.5, 62.5)])
+        self.assertEqual(engine.calls[200.0], 4)  # warm-up plus three timed blocks, then stop
+
+    def test_total_budget_stops_and_drops_a_half_measured_candidate(self):
+        engine, clock = self.stub_engine({300: (0.25, 0.0625, None), 200: (0.25, 0.03125, None)})
+        results = self.run_benchmark(engine, clock, [300, 200], timed=4, total_budget_s=0.45)
+        self.assertEqual(results, [])
+        self.assertEqual(list(engine.calls), [300.0])
+        self.assertEqual(choose_block(300, results), 300)
+
+
+class OfflineRetrievalTests(unittest.TestCase):
+    """ai/rvc/infer/vc/pipeline.py: offline conversion shares the realtime retrieval blend."""
+
+    def pipeline(self):
+        rvc_dir = str(Path(__file__).resolve().parents[1] / "rvc")
+        if rvc_dir not in sys.path:
+            sys.path.insert(0, rvc_dir)
+        try:
+            from infer.vc import pipeline
+        except ImportError as exc:
+            self.skipTest(f"RVC inference dependencies unavailable: {exc}")
+        return pipeline
+
+    def test_vc_uses_the_shared_blend(self):
+        import inspect
+
+        source = inspect.getsource(self.pipeline().Pipeline.vc)
+        self.assertIn("blend_index_features(", source)
+        self.assertNotIn("weight.sum(axis=1", source)
+
+    def test_non_finite_output_is_rejected_before_int16(self):
+        import inspect
+
+        source = inspect.getsource(self.pipeline().Pipeline.pipeline)
+        self.assertLess(source.index("np.isfinite(audio_opt)"), source.index("astype(np.int16)"))
 
 
 if __name__ == "__main__":

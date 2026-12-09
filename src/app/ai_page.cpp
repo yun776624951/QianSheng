@@ -121,11 +121,12 @@ void App::aiInit() {
 }
 
 void App::aiShutdown() {
+    // Idempotent: shutdown() and ~App() both get here.
     if (aiAttached_) {
         audio.setExternalVoice(nullptr);
         aiAttached_ = false;
     }
-    ai_.stop();
+    if (ai_.started()) ai_.stop();
     if (aiTask_.running()) aiTask_.cancel();
     aiTask_.reset();
 }
@@ -183,7 +184,11 @@ void App::aiApply() {
     }
     const AiModelInfo* m = aiCurrentModel();
     const bool can = m && aiPaths_.envInstalled && aiPaths_.programFound;
-    const std::string key = can ? fmt("%s|%d|%d|%d|%d", m->path.c_str(), s.ai.blockMs, s.ai.crossfadeMs, s.ai.extraMs, (int)m->hasIndex) : std::string();
+    // The block the worker ends up with is a run-time result and stays out of the key; whether it
+    // may choose one is a setting, so it belongs here (switching it must restart the worker).
+    const std::string key = can ? fmt("%s|%d|%d|%d|%d|%d", m->path.c_str(), s.ai.blockMs, s.ai.crossfadeMs, s.ai.extraMs, (int)m->hasIndex,
+                                     (int)s.ai.blockAuto)
+                              : std::string();
     if (!key.empty() && key == aiRunningKey_ && ai_.started()) return;
     if (ai_.started()) ai_.stop();
     aiRunningKey_ = key;
@@ -198,6 +203,7 @@ void App::aiApply() {
     c.blockMs = s.ai.blockMs;
     c.crossfadeMs = s.ai.crossfadeMs;
     c.extraMs = s.ai.extraMs;
+    c.autoBlock = s.ai.blockAuto;
     aiPushParams();
     std::string err;
     ai_.start(c, &err);  // failures show up in ai_.status()
@@ -484,7 +490,8 @@ void App::drawAiLiveCard() {
             ImGui::TextDisabled("%s", st.text.c_str());
             break;
         case AiState::Ready:
-            ImGui::TextColored(kOk, "%s", TR("● 就绪", "● ready"));
+            if (st.stalled) ImGui::TextColored(kWarn, "%s", TR("● 等待 AI 进程响应…", "● waiting for the AI process to respond..."));
+            else ImGui::TextColored(kOk, "%s", TR("● 就绪", "● ready"));
             ImGui::SameLine();
             ImGui::TextDisabled(TR("推理 %.0f ms（p95 %.0f）· AI 延迟约 %.0f ms · 块 %d ms · 迟到 %llu", "inference %.0f ms (p95 %.0f) · AI latency ~%.0f ms · block %d ms · late %llu"),
                                 st.inferMs, st.inferP95Ms, st.latencyMs, st.blockMs, (unsigned long long)st.late);
@@ -572,13 +579,13 @@ void App::drawAiLiveCard() {
         static const int kBlocks[] = {60, 80, 100, 130, 160, 200, 250, 300};
         static const int kFades[] = {20, 30, 50, 80};
         static const int kExtras[] = {500, 1000, 2000};
-        auto intCombo = [&](const char* id, const char* label, int* v, const int* opts, int n, const char* unit) {
+        auto intCombo = [&](const char* id, const char* label, int* v, const int* opts, int n, const char* unit, const char* preview = nullptr) {
             ImGui::AlignTextToFramePadding();
             ImGui::TextUnformatted(label);
             ImGui::SameLine(labelW);
             ImGui::SetNextItemWidth(160 * dpi_);
             bool changed = false;
-            if (ImGui::BeginCombo(id, fmt("%d %s", *v, unit).c_str())) {
+            if (ImGui::BeginCombo(id, preview ? preview : fmt("%d %s", *v, unit).c_str())) {
                 for (int i = 0; i < n; ++i)
                     if (ImGui::Selectable(fmt("%d %s", opts[i], unit).c_str(), *v == opts[i])) {
                         *v = opts[i];
@@ -589,7 +596,24 @@ void App::drawAiLiveCard() {
             return changed;
         };
         bool restart = false;
-        restart |= intCombo("##aiblock", TR("块大小", "Block size"), &s.ai.blockMs, kBlocks, 8, "ms");
+        bool blockAuto = s.ai.blockAuto;
+        if (checkRow("aiblockauto", TR("自动选择块大小", "Automatic block size"), &blockAuto,
+                     TR("启动时实测推理速度，选出延迟最低且稳定的块。",
+                        "Measures the inference speed at start-up and picks the block with the lowest latency that stays stable."))) {
+            s.ai.blockAuto = blockAuto;
+            restart = true;
+        }
+        // In automatic mode the worker picks a block no larger than the requested one while it
+        // loads, so the drop-down only shows what it settled on.
+        const std::string autoPreview = fmt(TR("自动（当前 %d ms）", "automatic (now %d ms)"), st.blockMs > 0 ? st.blockMs : s.ai.blockMs);
+        ImGui::BeginDisabled(s.ai.blockAuto);
+        const bool blockPicked = intCombo("##aiblock", TR("块大小", "Block size"), &s.ai.blockMs, kBlocks, 8, "ms",
+                                          s.ai.blockAuto ? autoPreview.c_str() : nullptr);
+        ImGui::EndDisabled();
+        if (blockPicked) {
+            s.ai.blockAuto = false;  // a manual choice takes over from the automatic one
+            restart = true;
+        }
         restart |= intCombo("##aifade", TR("交叉淡化", "Cross-fade"), &s.ai.crossfadeMs, kFades, 4, "ms");
         restart |= intCombo("##aiextra", TR("上下文长度", "Context"), &s.ai.extraMs, kExtras, 3, "ms");
         if (restart) {
@@ -608,7 +632,7 @@ void App::drawAiLiveCard() {
                 ImGui::TextColored(kWarn, TR("推理 p95 %.0f ms 已接近块大小（%d ms），迟到 %llu 次：建议把块调大。",
                                              "Inference p95 %.0f ms is close to the block size (%d ms), %llu late: use a larger block."),
                                    st.inferP95Ms, st.blockMs, (unsigned long long)st.late);
-            } else if (st.late == 0) {
+            } else if (st.late == 0 && !s.ai.blockAuto) {  // in automatic mode the worker already picked the smallest one
                 int suggest = 0;
                 for (int b : kBlocks)
                     if ((float)b >= 2.5f * st.inferP95Ms) suggest = b;

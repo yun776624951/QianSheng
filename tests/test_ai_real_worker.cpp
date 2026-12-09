@@ -1,9 +1,12 @@
 // Optional real RVC worker smoke test. Set QS_TEST_REAL_MODEL, QS_TEST_PYTHON and
 // QS_TEST_AI_DIR; without them the test is skipped (77).
+// Optional: QS_TEST_BLOCK_MS (requested block, default 300, 40..500 in steps of 10 ms),
+// QS_TEST_AUTO_BLOCK=1 (let the worker benchmark and choose the block), QS_TEST_SECONDS (default 30).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <thread>
 #include <vector>
 #include "app/ai_bridge.h"
@@ -31,6 +34,25 @@ int main() {
         std::puts("SKIPPED: QS_TEST_AI_DIR and an installed AI environment are required");
         return 77;
     }
+    int blockMs = 300;
+    if (const char* value = std::getenv("QS_TEST_BLOCK_MS")) {
+        char* end = nullptr;
+        const long parsed = std::strtol(value, &end, 10);
+        const bool ok = end && *end == '\0' && parsed >= 40 && parsed <= 500 && parsed % 10 == 0;
+        QS_CHECK(ok, "QS_TEST_BLOCK_MS must be 40..500 ms in steps of 10 ms, got '%s'", value);
+        if (!ok) return qsTestResult();
+        blockMs = (int)parsed;
+    }
+    double seconds = 30.0;
+    if (const char* value = std::getenv("QS_TEST_SECONDS")) {
+        char* end = nullptr;
+        const double parsed = std::strtod(value, &end);
+        const bool ok = end && *end == '\0' && parsed > 0.0;
+        QS_CHECK(ok, "QS_TEST_SECONDS must be a positive number of seconds, got '%s'", value);
+        if (!ok) return qsTestResult();
+        seconds = parsed;
+    }
+    const bool autoBlock = qs::environmentVariable("QS_TEST_AUTO_BLOCK") == "1";
     timeBeginPeriod(1);
     qs::AiVoiceClient client;
     qs::AiWorkerConfig cfg;
@@ -40,7 +62,8 @@ int main() {
     cfg.modelPath = qs::utf8ToWide(qs::joinPath(model, "model.pth"));
     if (qs::fileExists(qs::joinPath(model, "model.index"))) cfg.indexPath = qs::utf8ToWide(qs::joinPath(model, "model.index"));
     cfg.logDir = qs::utf8ToWide(paths.logsDir());
-    cfg.blockMs = 300;
+    cfg.blockMs = blockMs;
+    cfg.autoBlock = autoBlock;
     std::string error;
     const auto loadStart = std::chrono::steady_clock::now();
     QS_CHECK(client.start(cfg, &error), "start: %s", error.c_str());
@@ -56,12 +79,18 @@ int main() {
     const double loadSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - loadStart).count();
     QS_INFO("real model loaded in %.2f s: %s", loadSeconds, status.text.c_str());
 
-    const int blockFrames = (int)std::lround(cfg.blockMs * 48.0);
+    // Stream in real time with the block that is actually in use: the worker may have chosen a
+    // smaller one while it loaded, and it rejects a request of any other length.
+    const int chosenMs = status.blockMs > 0 ? status.blockMs : blockMs;
+    const int blockFrames = chosenMs * 48;
     input.assign((size_t)blockFrames, 0.0f);
     output.assign((size_t)blockFrames, 0.0f);
     double peak = 0.0, sumSquares = 0.0, maxCallMs = 0.0;
     size_t samples = 0;
-    for (int block = 0; block < 100; ++block) {
+    const auto streamStart = std::chrono::steady_clock::now();
+    double elapsed = 0.0;
+    long block = 0;
+    while (elapsed < seconds) {
         for (int i = 0; i < blockFrames; ++i) {
             const double phase = 6.283185307179586 * 180.0 * (double)(block * blockFrames + i) / 48000.0;
             input[i] = 0.2f * (float)std::sin(phase) + 0.05f * (float)std::sin(phase * 2.0);
@@ -70,20 +99,26 @@ int main() {
         client.process(input.data(), output.data(), blockFrames);
         maxCallMs = std::max(maxCallMs, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before).count());
         for (float value : output) {
-            QS_CHECK(std::isfinite(value), "finite output at block %d", block);
+            QS_CHECK(std::isfinite(value), "finite output at block %ld", block);
             peak = std::max(peak, (double)std::fabs(value));
             sumSquares += (double)value * value;
             ++samples;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds((int)cfg.blockMs));
+        std::this_thread::sleep_for(std::chrono::milliseconds(chosenMs));
+        elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - streamStart).count();
+        ++block;
     }
     status = client.status();
     QS_CHECK(status.blocks >= 50, "converted blocks: %llu", (unsigned long long)status.blocks);
     QS_CHECK(peak > 0.001f, "non-silent model output, peak %.5f", peak);
-    QS_CHECK(status.inferP95Ms > 0 && status.inferP95Ms < cfg.blockMs * 0.8, "inference p95 %.1f ms < %.1f ms", status.inferP95Ms, cfg.blockMs * 0.8);
+    QS_CHECK(status.inferP95Ms > 0 && status.inferP95Ms < status.blockMs * 0.8f, "inference p95 %.1f ms < %.1f ms", status.inferP95Ms,
+             status.blockMs * 0.8f);
     QS_CHECK(maxCallMs < 5.0, "audio callback never blocks: %.3f ms", maxCallMs);
-    QS_INFO("real worker: %llu blocks, p95 %.1f ms, latency %.1f ms, rms %.5f, max process %.3f ms",
-            (unsigned long long)status.blocks, status.inferP95Ms, status.latencyMs, std::sqrt(sumSquares / samples), maxCallMs);
+    QS_INFO("real worker: block %d ms (requested %d, automatic %s), %llu blocks, p95 %.1f ms, latency %.1f ms, late %llu, dropped %llu, slow %llu, "
+            "rms %.5f, max process %.3f ms",
+            status.blockMs, blockMs, autoBlock ? "on" : "off", (unsigned long long)status.blocks, status.inferP95Ms, status.latencyMs,
+            (unsigned long long)status.late, (unsigned long long)status.dropped, (unsigned long long)status.slow, std::sqrt(sumSquares / (double)samples),
+            maxCallMs);
     client.stop();
     timeEndPeriod(1);
     return qsTestResult();

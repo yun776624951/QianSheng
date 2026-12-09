@@ -259,6 +259,7 @@ void applySettings(const json& j, AppSettings& s) {
         ai.indexRate = getFloat(*a, "indexRate", ai.indexRate, 0.0f, 1.0f);
         ai.rmsMix = getFloat(*a, "rmsMix", ai.rmsMix, 0.0f, 1.0f);
         ai.blockMs = getInt(*a, "blockMs", ai.blockMs, 40, 500);
+        ai.blockAuto = getBool(*a, "blockAuto", ai.blockAuto);
         ai.crossfadeMs = getInt(*a, "crossfadeMs", ai.crossfadeMs, 10, 200);
         ai.extraMs = getInt(*a, "extraMs", ai.extraMs, 0, 3000);
         ai.f0Method = getInt(*a, "f0Method", ai.f0Method, 0, 2);
@@ -462,7 +463,8 @@ bool saveSettings(const AppSettings& s, const std::string& path) {
         ai.sanitize();
         setKnown(j, "ai", json{{"enabled", ai.enabled},     {"root", ai.root},         {"model", ai.model},         {"pitchAuto", ai.pitchAuto},
                                {"pitch", ai.pitch},         {"formant", ai.formant},   {"indexRate", ai.indexRate}, {"rmsMix", ai.rmsMix},
-                               {"blockMs", ai.blockMs},     {"crossfadeMs", ai.crossfadeMs}, {"extraMs", ai.extraMs}, {"f0Method", ai.f0Method}});
+                               {"blockMs", ai.blockMs},     {"blockAuto", ai.blockAuto}, {"crossfadeMs", ai.crossfadeMs}, {"extraMs", ai.extraMs},
+                               {"f0Method", ai.f0Method}});
         return writeFileAtomic(path, j.dump(2, ' ', false, json::error_handler_t::replace));
     } catch (const std::exception&) {
         return false;

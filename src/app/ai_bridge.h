@@ -25,9 +25,11 @@ struct AiWorkerConfig {
     int blockMs = 300;       // 40..500, multiple of 10
     int crossfadeMs = 50;
     int extraMs = 1000;
+    bool autoBlock = false;   // the worker benchmarks and may pick a smaller block (ready text)
     // tests: one-block echo without torch, optional simulated load/inference time
     bool fakeEngine = false;
     int fakeLoadMs = 0, fakeInferMs = 0;
+    int fakeBlockMs = 0;      // fake engine only: report this block as chosen (0 = not reported)
     int heartbeatS = 3;      // the worker ends itself after this long without a request
 };
 
@@ -54,7 +56,8 @@ struct AiStatus {
     uint64_t late = 0;        // output underruns (silence inserted)
     uint64_t dropped = 0;     // input samples dropped (worker too slow)
     uint64_t slow = 0;        // responses that took longer than one block
-    int blockMs = 0;
+    int blockMs = 0;          // the block in use (the worker's choice once it reported one)
+    bool stalled = false;     // a request is unanswered for more than 2 s
     unsigned long workerPid = 0;
     bool inJob = true;
     std::wstring logPath;
@@ -72,7 +75,7 @@ public:
     // Launches the worker and the client thread. Loading continues in the background (watch
     // status()); false + *error when the worker can not even be launched. Restarts if running.
     bool start(const AiWorkerConfig& cfg, std::string* error);
-    // Asks the worker to stop, ends it after 2 s at the latest. Safe while the audio thread is
+    // Asks the worker to stop, ends it after 0.5 s at the latest. Safe while the audio thread is
     // still calling process(): from now on it gets silence.
     void stop();
     bool started() const;

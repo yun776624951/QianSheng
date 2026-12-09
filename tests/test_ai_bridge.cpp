@@ -173,6 +173,15 @@ long exactDelay(const std::vector<float>& x, const std::vector<float>& y, long m
     return -1;
 }
 
+// The worker configuration the client wrote for this run (same stamp as its log file).
+std::string workerConfigJson(const qs::AiStatus& status) {
+    std::string path = qs::wideToUtf8(status.logPath);
+    const size_t dot = path.find_last_of('.');
+    if (dot != std::string::npos) path = path.substr(0, dot) + ".json";
+    std::string text;
+    return qs::readFile(path, text) ? text : std::string();
+}
+
 qs::AiWorkerConfig baseConfig(const std::wstring& py, const std::wstring& aiDir, const std::wstring& logDir) {
     qs::AiWorkerConfig c;
     c.python = py;
@@ -335,6 +344,53 @@ int main() {
         cfg = baseConfig(py, aiDir, logDir);
         cfg.blockMs = 105;
         QS_CHECK(!c.start(cfg, &err), "block size must be a multiple of 10 ms");
+    }
+
+    // I. the worker settles on a smaller block (fake engine): the client adopts it everywhere
+    {
+        qs::AiVoiceClient c;
+        qs::AiWorkerConfig cfg = baseConfig(py, aiDir, logDir);
+        cfg.blockMs = 100;
+        cfg.fakeBlockMs = 80;
+        std::string err;
+        QS_CHECK(c.start(cfg, &err), "start: %s", err.c_str());
+        QS_CHECK(waitState(c, qs::AiState::Ready, 20.0), "ready (%s: %s)", qs::aiStateName(c.status().state), c.status().text.c_str());
+        QS_CHECK(c.status().blockMs == 80, "adopted the block the worker chose, got %d ms", c.status().blockMs);
+        QS_CHECK(workerConfigJson(c.status()).find("\"fake_block_ms\": 80") != std::string::npos, "fake_block_ms reaches the worker");
+        const std::vector<float> x = testSignal(48000 * 3, 8);
+        const StreamResult r = stream(c, x);
+        const long lag = exactDelay(x, r.y, 48000);
+        const qs::AiStatus s = c.status();
+        const long reported = (long)c.latencySamples();
+        const long block = 80 * 48, margin = std::min(block, std::max(block / 2, 960L));  // as start() derives it
+        QS_INFO("adopted block: %d ms, exact delay %ld samples (%.1f ms), reported %ld, blocks %llu, late %llu, dropped %llu, max process() %.3f ms",
+                s.blockMs, lag, lag / 48.0, reported, (unsigned long long)s.blocks, (unsigned long long)s.late, (unsigned long long)s.dropped, r.maxCallMs);
+        QS_CHECK(lag > 0, "output is the input, bit-exact, delayed");
+        QS_CHECK(std::labs(lag - reported) <= kChunk, "reported latency %ld vs measured %ld", reported, lag);
+        QS_CHECK(lag <= block * 2 + margin + 2 * kChunk, "delay %ld <= echo + block + margin", lag);
+        QS_CHECK(s.state == qs::AiState::Ready, "still ready (%s: %s)", qs::aiStateName(s.state), s.text.c_str());
+        QS_CHECK(s.blocks > 0, "blocks converted: %llu", (unsigned long long)s.blocks);
+        QS_CHECK(s.late == 0 && s.dropped == 0, "no underruns/drops in steady state (late %llu, dropped %llu)", (unsigned long long)s.late,
+                 (unsigned long long)s.dropped);
+        c.stop();
+    }
+
+    // J. a fake block that is out of range or not a multiple of 10 ms never reaches the worker
+    {
+        static const int kBadFakeBlocks[] = {700, 255};
+        for (int fakeBlockMs : kBadFakeBlocks) {
+            qs::AiVoiceClient c;
+            qs::AiWorkerConfig cfg = baseConfig(py, aiDir, logDir);
+            cfg.blockMs = 100;
+            cfg.fakeBlockMs = fakeBlockMs;
+            std::string err;
+            QS_CHECK(c.start(cfg, &err), "start (fake_block_ms %d): %s", fakeBlockMs, err.c_str());
+            QS_CHECK(waitState(c, qs::AiState::Ready, 20.0), "ready (fake_block_ms %d): %s", fakeBlockMs, c.status().text.c_str());
+            const qs::AiStatus s = c.status();
+            QS_CHECK(s.blockMs == 100, "requested block kept (fake_block_ms %d), got %d ms", fakeBlockMs, s.blockMs);
+            QS_CHECK(workerConfigJson(s).find("fake_block_ms") == std::string::npos, "fake_block_ms %d must not be written", fakeBlockMs);
+            c.stop();
+        }
     }
 
     // H. optional endurance run with the same non-blocking audio callback contract.
