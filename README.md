@@ -9,6 +9,7 @@
 - 变声前先做 **AI 降噪（RNNoise）+ 只认人声的噪声门**（挡键盘声）
 - 音效板（12 个格子，WAV/MP3/FLAC，可绑热键）、全局热键（支持鼠标侧键）、按键说话、监听
 - 首次启动有设置向导；自动检测虚拟声卡并给出每个软件的设置步骤
+- 链路条：麦克风 → 变声 → 虚拟声卡 → 正在听，一眼看出哪一环出了问题、谁在接收你的变声
 - 中文 / English 界面，深色主题，支持高分屏
 
 > DSP 变声算法本身的延迟约 37 ms（含 AI 降噪），低延迟模式（关 AI 降噪）约 19 ms；整套处理只占一个 CPU 核心的 3% 左右。可选 RVC AI 声线使用独立的本地推理进程；默认请求 300 ms 音频块，启动时自动实测并选用更小的块。本机 RTX 4090 上自动选 80 ms，客户端报告延迟约 202 ms（不含声卡和聊天软件缓冲）。
@@ -70,7 +71,7 @@ Windows 不允许普通程序“假装”成麦克风，所有电脑变声器都
 | AI 变声（RVC / w-okada）要好显卡，延迟上百毫秒，安装复杂 | 默认 DSP 模式无需显卡、算法延迟 19–37 ms；需要更像真人的声线时再启用可选 RVC，接受约 0.3–0.6 秒或更高的本地推理延迟 |
 | 噪音在升调后更刺耳，键盘声被一起变声 | 变声**之前**先做 RNNoise AI 降噪；噪声门用 AI 人声检测，只为说话开门 |
 | Discord 的 Krisp 把变声“吃掉”，声音断断续续 / 变机器人 | 向导和教程明确提示关闭；降噪在千声里完成 |
-| VB-Cable 装了也不会用，对方听不到 | 自动识别虚拟声卡并自动选为输出；输出不是虚拟声卡时顶部持续提示；每个软件的设置步骤写在程序里 |
+| VB-Cable 装了也不会用，对方听不到 | 自动识别虚拟声卡并自动选为输出；输出不是虚拟声卡时顶部持续提示；链路条显示正在接收变声的程序；每个软件的设置步骤写在程序里 |
 | 免费版限制声音、订阅收费、广告、要登录、收集数据 | 免费开源（MIT），运行无需账号、无广告；DSP 与 AI 推理均在本地，安装 AI 环境时才需要联网下载依赖和权重 |
 | 系统级驱动 / 钩子卸载后麦克风坏掉，担心反作弊 | 不安装自己的驱动、不注入任何进程、不读写游戏内存；删掉文件夹即卸载 |
 | 选错麦克风造成回路啸叫；蓝牙耳机麦克风音质极差 | 设备列表标出“虚拟线/立体声混音（会形成回路）”和“蓝牙免提（窄带 8–16 kHz）”并给出建议 |
@@ -84,7 +85,7 @@ Windows 不允许普通程序“假装”成麦克风，所有电脑变声器都
 ## 四、常见问题
 
 **对方听不到 / 听到的是原声**
-在对方软件里确认麦克风是 `CABLE Output`；确认千声“设备”页的输出是 `CABLE Input`；顶部按钮为“变声已开启”；没有处于静音或按键说话状态。
+先看顶栏下方的链路条：哪一环是黄色就按提示处理。“正在听”会列出正在接收你变声的程序（只统计正在采集的）；显示“还没有程序在听”时，把对方软件里的麦克风选成 `CABLE Output`（步骤在“设备”页）。再确认千声“设备”页的输出是 `CABLE Input`、顶部按钮为“变声已开启”、没有处于静音或按键说话状态。
 
 **声音断断续续、像机器人**
 关闭聊天软件里的噪声抑制（Krisp）/ 回声消除 / 自动增益；把千声“降噪”页的门限调低一点；“设备”页的“缓冲欠载次数”一直增长说明电脑太忙，可关闭“低延迟模式”。
@@ -149,7 +150,7 @@ AI 推理在独立 Python 进程中运行，RVC 权重只通过 `weights_only=Tr
 ### 目录
 ```
 src/dsp/      变声算法（与平台无关）：pitch_tracker / voice_shifter / effects / denoise / voice_engine / presets
-src/app/      Windows 程序：audio_engine(miniaudio) / app(界面) / hotkeys / config / soundboard / platform / main_win
+src/app/      Windows 程序：audio_engine(miniaudio) / app(界面) / hotkeys / config / soundboard / platform / main_win / link_monitor(链路会话) / chain_bar(链路条)
 ai/            本地 RVC 环境、worker、模型导入/训练/诊断与 Python 测试
 res/          图标、清单、版本信息
 tools/        离线渲染、客观测试(analyze.py)、Linux 界面预览等开发工具
@@ -159,7 +160,7 @@ third_party/  Dear ImGui、miniaudio、RNNoise(v0.1.1，已去掉 VLA 以支持 
 ### 编译与测试
 - **Visual Studio 2019/2022**（勾选“使用 C++ 的桌面开发”）+ CMake：双击 `build.bat`，或
   `cmake -S . -B build-msvc -A x64 && cmake --build build-msvc --config Release`。这是参考发布构建（CI 同样如此），额外启用了 `/DEPENDENTLOADFLAG:0x800`（只从 System32 加载 DLL）、`/guard:cf` 和 `/CETCOMPAT`。
-- **自动化测试**：`ctest --test-dir build-msvc -C Release --output-on-failure`。`tests/test_*.cpp` 每个文件都是独立程序，CMake 会自动收集；覆盖变调精度、恒等透明度与延迟、块大小无关性、全部预设、嗓音测量、损坏/恶意的设置与预设文件、测量线程交接、抖动缓冲长时仿真和 DLL 加载路径。非 Windows 平台只构建 DSP/设置库与测试（CI 在 Linux 上用 ASan/UBSan/TSan 跑）。
+- **自动化测试**：`ctest --test-dir build-msvc -C Release --output-on-failure`。`tests/test_*.cpp` 每个文件都是独立程序，CMake 会自动收集；覆盖变调精度、恒等透明度与延迟、块大小无关性、全部预设、嗓音测量、损坏/恶意的设置与预设文件、测量线程交接、抖动缓冲长时仿真、DLL 加载路径、链路判定规则和会话监视（后者需要虚拟声卡，没有时按跳过处理）。非 Windows 平台只构建 DSP/设置库与测试（CI 在 Linux 上用 ASan/UBSan/TSan 跑）。
 - **AI Python 测试**：在 `ai/` 目录运行 `python -m unittest discover -s tests -v`。真实 worker 测试需额外设置 `QS_TEST_PYTHON`、`QS_TEST_REAL_MODEL`、`QS_TEST_AI_DIR` 和 `QIANSHENG_AI_ROOT`；未配置时 CTest 按跳过处理。它还可以用 `QS_TEST_AUTO_BLOCK=1`（自动选块）、`QS_TEST_BLOCK_MS`（指定块）和 `QS_TEST_SECONDS`（时长）做实时压力。
 - **版本号只在 `CMakeLists.txt` 的 `project(... VERSION x.y.z)` 定义**，`version.h`、资源文件和清单都由模板生成。
 - **在 Linux / macOS 上交叉编译**：`pip install ziglang`，然后 `./build_zig.sh`，输出 `build/win/QianSheng.exe`（不含上述 MSVC 链接加固）。
@@ -168,6 +169,11 @@ third_party/  Dear ImGui、miniaudio、RNNoise(v0.1.1，已去掉 VLA 以支持 
 ---
 
 ## 六、更新记录
+
+**1.3.0**
+- 新增：链路条（顶栏下方）与“设备 → 链路自检”：麦克风 → 变声 → 虚拟声卡 → 正在听，哪一环有问题直接标黄并说明原因。
+- 新增：显示正在接收你变声的程序（读取虚拟声卡采集端点上的音频会话，只读系统信息），例如“正在听：QQ.exe”；首次检测到某个程序时提示关闭它自带的降噪 / 回声消除 / 自动增益（Discord 特别点名 Krisp），可以不再提示。
+- 测试：链路判定 21 + 13 条用例；会话监视器端到端测试（需要虚拟声卡）：另一个进程开始采集后约 0.1 秒被看到，停止后立即消失。
 
 **1.2.0**
 - 新增：AI 声线启动时自动选择块大小（默认开启）。加载阶段实测几个候选块，选出推理耗时余量充足的最小块；本机 RTX 4090 上默认请求的 300 ms 块会降到 80 ms，AI 延迟从约 544 ms 降到约 202 ms（10 分钟实时压力：0 次迟到、0 个丢弃采样）。手动选块即关闭自动。
