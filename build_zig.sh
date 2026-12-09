@@ -37,7 +37,7 @@ for f in third_party/rnnoise/src/{denoise,rnn,rnn_data,pitch,kiss_fft,celt_lpc}.
   [ "$o" -nt "$f" ] || compile "$f" "$o" c
 done
 for f in third_party/imgui/{imgui,imgui_draw,imgui_tables,imgui_widgets,imgui_impl_win32,imgui_impl_dx11}.cpp \
-         src/dsp/*.cpp src/app/{app,audio_engine,config,diagnostics,hotkeys,main_win,platform,soundboard}.cpp; do
+         src/dsp/*.cpp src/app/{app,ai_page,ai_bridge,ai_runtime,child_process,audio_engine,config,diagnostics,hotkeys,main_win,platform,soundboard}.cpp; do
   o="$OUT/obj/$(basename "${f%.*}").o"; objs+=("$o")
   compile "$f" "$o" cpp
 done
@@ -45,5 +45,7 @@ fail=0; for p in "${pids[@]}"; do wait "$p" || fail=1; done
 [ $fail = 0 ] || { echo "compile failed"; exit 1; }
 ( cd "$GEN" && $ZIG rc /fo ../app.res app.rc )
 $ZIG c++ -target $TARGET -O2 -municode -Wl,--subsystem,windows -o "$OUT/QianSheng.exe" "${objs[@]}" "$OUT/app.res" \
-  -ld3d11 -ld3dcompiler_47 -ldxgi -lgdi32 -ldwmapi -limm32 -lshell32 -lcomdlg32 -ladvapi32 -lwinmm -luser32 -lole32
+  -ld3d11 -ld3dcompiler_47 -ldxgi -lgdi32 -ldwmapi -limm32 -lshell32 -lcomdlg32 -ladvapi32 -lwinmm -luser32 -lole32 -luuid -lbcrypt
+# the Python side of the AI voice ships next to the exe
+rm -rf "$OUT/ai" && cp -r ai "$OUT/ai" && find "$OUT/ai" -name __pycache__ -type d -prune -exec rm -rf {} +
 ls -la "$OUT/QianSheng.exe"

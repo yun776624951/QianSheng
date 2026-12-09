@@ -12,11 +12,20 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: '3.11'
+      - name: Test AI helpers
+        working-directory: ai
+        run: python -m unittest discover -s tests -v
       - name: Configure (Visual Studio 2022, x64)
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
       - name: Build
         run: cmake --build build --config Release --parallel
       - name: Test
+        env:
+          QS_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
         run: ctest --test-dir build -C Release --output-on-failure
       - name: Checksum
         shell: pwsh
@@ -29,6 +38,12 @@ jobs:
           path: |
             build/Release/QianSheng.exe
             build/Release/QianSheng.exe.sha256
+            build/Release/ai/
+            README.md
+            LICENSE
+            third_party/json.LICENSE
+            third_party/miniaudio.LICENSE
+            third_party/imgui/LICENSE.txt
 
   linux-sanitizers:
     # The DSP core and the settings code are platform independent: run their tests under

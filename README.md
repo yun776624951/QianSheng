@@ -1,6 +1,6 @@
 # 千声 QianSheng · Windows 实时变声器
 
-免费、开源、完全离线、不需要显卡的实时变声器。单个 exe，绿色免安装。
+免费、开源的 Windows 实时变声器。内置 DSP 变声开箱即用、无需显卡；另提供可选的本地 RVC AI 声线（需单独配置 Python 环境，推荐 NVIDIA 显卡）。DSP 核心为单个 exe，AI 功能还需要程序旁的 `ai/` 目录与本地环境。
 专门针对大家用变声器时最常吐槽的几个问题设计：**电音/塑料感、男变女像花栗鼠、一刀切的预设、延迟、噪音、设置太绕、收费和广告**。
 
 - 26 个内置声音：男变女（自然 / 甜美 / 御姐）、女变男（自然 / 低音炮）、大叔、阳光青年、机器人、外星人、怪兽、恶魔、幽灵、花栗鼠、巨人、电话、对讲机、大喇叭、电台主播、8-bit、水下、山洞、礼堂、电音修音、自然修音、和声……
@@ -11,7 +11,7 @@
 - 首次启动有设置向导；自动检测虚拟声卡并给出每个软件的设置步骤
 - 中文 / English 界面，深色主题，支持高分屏
 
-> 变声算法本身的延迟约 37 ms（含 AI 降噪），低延迟模式（关 AI 降噪）约 19 ms；整套处理只占一个 CPU 核心的 3% 左右。
+> DSP 变声算法本身的延迟约 37 ms（含 AI 降噪），低延迟模式（关 AI 降噪）约 19 ms；整套处理只占一个 CPU 核心的 3% 左右。可选 RVC AI 声线使用独立的本地推理进程，默认 300 ms 音频块；在本机 RTX 4090 的测试模型上，客户端报告延迟约 546 ms（不含声卡和聊天软件缓冲），不能理解为 300 ms 端到端延迟。
 
 ---
 
@@ -67,11 +67,11 @@ Windows 不允许普通程序“假装”成麦克风，所有电脑变声器都
 |---|---|
 | “机械音特别重，人声塑料感”；“只是单纯拉高/压低音调，改变不了人声底色，粗嗓子变少女会发闷、发糊” | 用基音同步叠加（PSOLA）做变调，保留每个声门脉冲的波形；**共振峰（声道长度）独立控制**，男变女时声道缩短约 15–20%，不会变成花栗鼠；另有语调起伏、气声，让女声更柔、男声更稳 |
 | “音色完全锁死，不能根据自己的原声微调适配，原声粗细不同，套上固定声线都很突兀” | **嗓音测量**：读 10 秒测出你的平均音高，预设记录的是“目标音高”（如自然女声 205 Hz），升降调按你本人自动换算；所有参数都能再调并另存为自己的预设 |
-| AI 变声（RVC / w-okada）要好显卡，延迟上百毫秒，安装复杂 | 纯 DSP，CPU 约 3%，集显笔记本也能跑；算法延迟 19–37 ms；单个 exe（约 2.5 MB） |
+| AI 变声（RVC / w-okada）要好显卡，延迟上百毫秒，安装复杂 | 默认 DSP 模式无需显卡、算法延迟 19–37 ms；需要更像真人的声线时再启用可选 RVC，接受约 0.3–0.6 秒或更高的本地推理延迟 |
 | 噪音在升调后更刺耳，键盘声被一起变声 | 变声**之前**先做 RNNoise AI 降噪；噪声门用 AI 人声检测，只为说话开门 |
 | Discord 的 Krisp 把变声“吃掉”，声音断断续续 / 变机器人 | 向导和教程明确提示关闭；降噪在千声里完成 |
 | VB-Cable 装了也不会用，对方听不到 | 自动识别虚拟声卡并自动选为输出；输出不是虚拟声卡时顶部持续提示；每个软件的设置步骤写在程序里 |
-| 免费版限制声音、订阅收费、广告、要登录、收集数据 | 免费开源（MIT），离线运行，无账号、无广告、不联网 |
+| 免费版限制声音、订阅收费、广告、要登录、收集数据 | 免费开源（MIT），运行无需账号、无广告；DSP 与 AI 推理均在本地，安装 AI 环境时才需要联网下载依赖和权重 |
 | 系统级驱动 / 钩子卸载后麦克风坏掉，担心反作弊 | 不安装自己的驱动、不注入任何进程、不读写游戏内存；删掉文件夹即卸载 |
 | 选错麦克风造成回路啸叫；蓝牙耳机麦克风音质极差 | 设备列表标出“虚拟线/立体声混音（会形成回路）”和“蓝牙免提（窄带 8–16 kHz）”并给出建议 |
 | 换声音后音量忽大忽小 | 自动音量（与原声响度对齐，±6 dB 内）+ 压缩器 + 防削波限幅器 |
@@ -141,13 +141,16 @@ Windows 不允许普通程序“假装”成麦克风，所有电脑变声器都
 | CPU | 变声核心约 1.5%，整条链路约 3%（单核） |
 | 稳定性 | AddressSanitizer + UBSan 下跑完整界面与音频链路、ThreadSanitizer 下跑音频设备层，均无报错 |
 
-### 为什么不用 AI 变声（RVC）
-AI 变声音色更像真人，但需要独立显卡、模型文件和复杂环境，延迟通常上百毫秒，还涉及模仿特定真人声音的风险。千声的目标是“任何电脑、低延迟、开箱即用”。代码结构上把变声核心独立在 `src/dsp/`，以后可以加 ONNX 推理的 AI 引擎作为可选项。
+### 可选的 AI 变声（RVC）
+需要更接近真人声线时，可在“AI 声线”页安装本地环境、导入或训练模型，再启用实时 AI 声线。默认音频块为 300 ms，实际端到端延迟还受模型、显存、块长、输出抖动缓冲、虚拟声卡和聊天软件影响；请以程序内测量值为准。模型加载、崩溃、超时或欠载时输出静音，绝不回退到原声。
+
+AI 推理在独立 Python 进程中运行，RVC 权重只通过 `weights_only=True` 加载；这不是完整沙箱，仍应只导入可信模型。安装过程会从 PyPI、PyTorch CUDA 索引和 Hugging Face 下载依赖与权重，运行时不要求账号，也不会上传麦克风或模型。CPU 模式可用但通常无法实时，推荐 NVIDIA 显卡。
 
 ### 目录
 ```
 src/dsp/      变声算法（与平台无关）：pitch_tracker / voice_shifter / effects / denoise / voice_engine / presets
 src/app/      Windows 程序：audio_engine(miniaudio) / app(界面) / hotkeys / config / soundboard / platform / main_win
+ai/            本地 RVC 环境、worker、模型导入/训练/诊断与 Python 测试
 res/          图标、清单、版本信息
 tools/        离线渲染、客观测试(analyze.py)、Linux 界面预览等开发工具
 third_party/  Dear ImGui、miniaudio、RNNoise(v0.1.1，已去掉 VLA 以支持 MSVC)、nlohmann/json
@@ -157,6 +160,7 @@ third_party/  Dear ImGui、miniaudio、RNNoise(v0.1.1，已去掉 VLA 以支持 
 - **Visual Studio 2019/2022**（勾选“使用 C++ 的桌面开发”）+ CMake：双击 `build.bat`，或
   `cmake -S . -B build-msvc -A x64 && cmake --build build-msvc --config Release`。这是参考发布构建（CI 同样如此），额外启用了 `/DEPENDENTLOADFLAG:0x800`（只从 System32 加载 DLL）、`/guard:cf` 和 `/CETCOMPAT`。
 - **自动化测试**：`ctest --test-dir build-msvc -C Release --output-on-failure`。`tests/test_*.cpp` 每个文件都是独立程序，CMake 会自动收集；覆盖变调精度、恒等透明度与延迟、块大小无关性、全部预设、嗓音测量、损坏/恶意的设置与预设文件、测量线程交接、抖动缓冲长时仿真和 DLL 加载路径。非 Windows 平台只构建 DSP/设置库与测试（CI 在 Linux 上用 ASan/UBSan/TSan 跑）。
+- **AI Python 测试**：在 `ai/` 目录运行 `python -m unittest discover -s tests -v`。真实 worker 测试需额外设置 `QS_TEST_PYTHON`、`QS_TEST_REAL_MODEL`、`QS_TEST_AI_DIR` 和 `QIANSHENG_AI_ROOT`；未配置时 CTest 按跳过处理。
 - **版本号只在 `CMakeLists.txt` 的 `project(... VERSION x.y.z)` 定义**，`version.h`、资源文件和清单都由模板生成。
 - **在 Linux / macOS 上交叉编译**：`pip install ziglang`，然后 `./build_zig.sh`，输出 `build/win/QianSheng.exe`（不含上述 MSVC 链接加固）。
 - 离线试听任意预设：`tools/render.cpp`（见文件头注释）
@@ -164,6 +168,19 @@ third_party/  Dear ImGui、miniaudio、RNNoise(v0.1.1，已去掉 VLA 以支持 
 ---
 
 ## 六、更新记录
+
+**1.1.0**
+- 新增：可选本地 RVC AI 声线（测试版，默认关闭），包括环境安装/检查、模型导入、训练、离线转换、实时推理与诊断。
+- 修复：关闭 AI 声线后 DSP 变声不再变调（音高跟踪器的时间轴没有随合成缓冲一起重置，输出退化成原声，直到重启音频）。
+- 修复：AI worker 异常后立即静音，不再播放输出环缓存；子进程必须成功纳入 Job Object 才允许运行。
+- 修复：模型先复制到私有临时目录再校验，替换失败时保留旧模型；回滚失败明确报告备份路径。
+- 修复：检索索引偶尔因个别帧邻居不足而整块跳过（改为按行处理，缺邻居的帧保留原始特征）。
+- 修复：离线转换加载检索索引时没有大小上限，与实时路径的 512 MiB / 25 万向量限制不一致。
+- 修复：自动化测试使用独立临时配置目录；CI 运行 Python 与 AI bridge 测试，并打包 `ai/` 和许可证。
+- 改进：嗓音测量期间主输出与监听均静音，避免外放声音污染测量。
+- 改进：AI 环境安装前检查磁盘空间（不足 10 GiB 时报错，不开始下载）。
+- 改进：“AI 声线 → 延迟与稳定性”按实测推理耗时提示可以把块大小调小或调大。
+- 发布：版本文件夹由 `tools/package_release.ps1` 生成（exe、`ai/`、许可证、README、SHA-256）；发布包不再包含 `__pycache__`；`LICENSES/` 补 RVC 许可。
 
 **1.0.1**
 - 修复：监听设备在第一次启动时被写死，之后 Windows 换成耳机也还从扬声器出声。现在监听和麦克风都默认“跟随系统默认设备”；从 1.0.0 升级会自动改过来。
@@ -176,6 +193,8 @@ third_party/  Dear ImGui、miniaudio、RNNoise(v0.1.1，已去掉 VLA 以支持 
 
 ## 七、许可证与第三方组件
 千声源码：MIT（见 `LICENSE`）。第三方：Dear ImGui（MIT）、miniaudio（MIT-0 / 公有领域）、RNNoise（BSD-3-Clause, Xiph.Org）、nlohmann/json（MIT）。完整文本在 `LICENSES/`。
+
+可选 AI 声线另含：RVC（MIT，vendored 子集，上游 RVC-Project/Retrieval-based-Voice-Conversion-WebUI v2.3，文本见 `LICENSES/rvc-MIT.txt`）；PyAV（BSD-3-Clause，其 wheel 捆绑的 FFmpeg 库为 LGPL/GPL），替代 ffmpeg 做进程内解码。HuBERT、RMVPE 与预训练权重不随包分发，`ai/setup_env.ps1` 在安装时从 lj1995/VoiceConversionWebUI 下载，许可以各自上游为准。
 
 ## 八、请合法使用
 变声器适合游戏、直播、娱乐和保护隐私。请不要用于冒充他人、诈骗、骚扰或任何违法用途。
