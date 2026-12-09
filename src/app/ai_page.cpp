@@ -11,6 +11,7 @@
 #include <mutex>
 #include <thread>
 #include "../../third_party/imgui/imgui.h"
+#include "applog.h"
 #include "app.h"
 #include "platform.h"
 
@@ -40,6 +41,16 @@ std::string fmt(const char* f, ...) {
     std::vsnprintf(b, sizeof b, f, ap);
     va_end(ap);
     return b;
+}
+
+// One log line, printf-style. Never called from the audio callback (it does file IO).
+void logf(LogLevel level, const char* tag, const char* f, ...) {
+    char b[1024];
+    va_list ap;
+    va_start(ap, f);
+    std::vsnprintf(b, sizeof b, f, ap);
+    va_end(ap);
+    logLine(level, tag, b);
 }
 
 // Design section 8. The exact sentence the user agreed to is stored in the model's qs_model.json.
@@ -216,6 +227,20 @@ void App::aiTick() {
     }
     // the automatic pitch follows a new voice measurement
     if (s.ai.enabled && std::fabs(aiPitch() - aiPushedPitch_) > 1e-4f) aiPushParams();
+    // State changes go to the log as codes only: status.text can contain paths.
+    const AiStatus st = ai_.status();
+    if ((int)st.state != aiLogState_) {
+        aiLogState_ = (int)st.state;
+        logf(LogLevel::Info, "ai", "state %s block=%dms", aiStateName(st.state), st.blockMs);
+    }
+    if (st.stalled != aiLogStalled_) {
+        aiLogStalled_ = st.stalled;
+        logf(st.stalled ? LogLevel::Warn : LogLevel::Info, "ai", st.stalled ? "stalled" : "stalled cleared");
+    }
+    if (st.errorCode != aiLogError_) {
+        aiLogError_ = st.errorCode;
+        if (!st.errorCode.empty()) logf(LogLevel::Error, "ai", "error %s", st.errorCode.c_str());
+    }
 }
 
 void App::aiStartTask(AiTask::Kind kind) {

@@ -5,7 +5,19 @@
 #include <cstdarg>
 #include <cstdio>
 #include "../../third_party/imgui/imgui.h"
+#include "applog.h"
+#include "crashdump.h"
+#include "diagbundle.h"
 #include "platform.h"
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace qs {
 
@@ -41,11 +53,55 @@ std::string fmt(const char* f, ...) {
     return b;
 }
 
+// One log line, printf-style. Never called from the audio callback (it does file IO).
+void logf(LogLevel level, const char* tag, const char* f, ...) {
+    char b[1024];
+    va_list ap;
+    va_start(ap, f);
+    std::vsnprintf(b, sizeof b, f, ap);
+    va_end(ap);
+    logLine(level, tag, b);
+}
+
+// A multi-line text as one log line per non-empty line (the log format is one line = one entry).
+void logLines(LogLevel level, const char* tag, const char* prefix, const std::string& text) {
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t end = text.find('\n', pos);
+        if (end == std::string::npos) end = text.size();
+        if (end > pos) logLine(level, tag, (std::string(prefix) + text.substr(pos, end - pos)).c_str());
+        pos = end + 1;
+    }
+}
+
+// The logs folder, created if it does not exist yet ("" when it cannot be).
+std::string logsFolder() {
+    const std::string dir = logDirectory(configDirectory().c_str());
+    if (!dir.empty()) makeDirectory(dir);
+    return dir;
+}
+
+#ifdef _WIN32
+// One value of HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion as text ("" if it is missing):
+// DisplayVersion and CurrentBuild are REG_SZ, UBR (update build revision) is REG_DWORD.
+std::string windowsVersionValue(const wchar_t* name) {
+    const wchar_t* key = L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion";
+    wchar_t text[128] = {0};
+    DWORD cb = sizeof text;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_SZ, nullptr, text, &cb) == ERROR_SUCCESS) return wideToUtf8(text);
+    DWORD value = 0;
+    cb = sizeof value;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_DWORD, nullptr, &value, &cb) == ERROR_SUCCESS) return std::to_string(value);
+    return std::string();
+}
+#endif
+
 }  // namespace
 
 // ============================================================================ setup
 
 App::~App() {
+    logLine(LogLevel::Info, "app", "shutdown");
     chain_.stop();  // idempotent: shutdown() may already have stopped it
     aiShutdown();
 }
@@ -61,6 +117,12 @@ bool App::init(void* hwnd, float dpiScale, bool fontHasCjk) {
     dpi_ = dpiScale;
     cjk_ = fontHasCjk;
     loadSettingsOnce();
+    {
+        static const char* kLoadStatus[] = {"ok", "missing", "restored_from_backup", "reset_corrupt"};
+        const int st = (int)s.loadStatus;
+        logf(LogLevel::Info, "settings", "load status=%s quarantined=%d configVersion=%d", (st >= 0 && st < 4) ? kLoadStatus[st] : "?",
+             s.quarantinedPath.empty() ? 0 : 1, s.configVersion);
+    }
     // Diagnostics recordings contain the user's raw voice: do not keep them forever.
     if (s.diagAutoClean) cleanDiagnostics(configDirectory(), 30.0 * 86400.0);
     if (!cjk_) s.language = "en";
@@ -76,6 +138,21 @@ bool App::init(void* hwnd, float dpiScale, bool fontHasCjk) {
     audio.soundboard().setMasterVolume(s.soundsVolume);
     loadSounds();
     restartAudio();
+    logf(LogLevel::Info, "audio", "devices capture=%zu playback=%zu selected_in='%s' selected_out='%s' active_in='%s' active_out='%s'",
+         audio.captureDevices().size(), audio.playbackDevices().size(), s.inputDevice.c_str(), s.outputDevice.c_str(), audio.activeInput().c_str(),
+         audio.activeOutput().c_str());
+    // A dump from the last run that the user has not acknowledged: say so once; keep the newest three.
+    const std::string crashDir = joinPath(configDirectory(), "crashes");
+    const std::string newest = newestCrashDump(crashDir.c_str());
+    if (!newest.empty()) {
+        const size_t k = newest.find_last_of("\\/");
+        const std::string name = k == std::string::npos ? newest : newest.substr(k + 1);
+        if (name != s.lastCrashAck) {
+            crashNotice_ = name;
+            logf(LogLevel::Warn, "app", "unacknowledged crash dump: %s", name.c_str());
+        }
+    }
+    cleanCrashDumps(crashDir.c_str(), 3);
     aiInit();
     hk.setBindings(s);
     hk.start(hwnd_, &audio);
@@ -85,7 +162,8 @@ bool App::init(void* hwnd, float dpiScale, bool fontHasCjk) {
 }
 
 bool App::shutdown(bool save) {
-    if (save && !saveNow()) return false;
+    // (the exit line is written once, by the destructor)
+    if (save && !saveNow()) return false;  // the app stays open: main_win asks to retry
     chain_.stop();
     hk.stop();
     aiShutdown();
@@ -294,8 +372,12 @@ void App::restartAudio() {
         if (err == "input") audioError_ = TR("无法打开麦克风（可能被其他程序独占，或被 Windows 隐私设置禁止）。", "Cannot open the microphone (in exclusive use by another app, or blocked by Windows privacy settings).");
         else if (err.rfind("output", 0) == 0) audioError_ = TR("无法打开输出设备。", "Cannot open the output device.");
         else audioError_ = TR("音频启动失败：", "Audio failed to start: ") + err;
+        logf(LogLevel::Error, "audio", "start failed: %s", err.c_str());
     } else {
         audioError_.clear();
+        logf(LogLevel::Info, "audio", "start ok backend=%s in='%s' out='%s' monitor='%s'", audio.backendName().c_str(), audio.activeInput().c_str(),
+             audio.activeOutput().c_str(), audio.activeMonitor().c_str());
+        logLines(LogLevel::Info, "audio", "format: ", audio.formatReport());  // negotiated formats, one line each
     }
 }
 
@@ -396,7 +478,7 @@ void App::onDpiChanged(float newDpi) {
 
 void App::tick(double now) {
     now_ = now;
-    if (dirtyAt_ > 0 && now_ > dirtyAt_) saveNow();
+    if (dirtyAt_ > 0 && now_ > dirtyAt_ && !saveNow()) logf(LogLevel::Error, "settings", "save failed: %s", settingsPath().c_str());
     aiTick();
     chainTick(now);
     if (audio.consumeDeviceLost()) {
@@ -438,6 +520,20 @@ void App::tick(double now) {
         audio.calibrationResult(calibGen_, lastCal_);
         calibDone_ = true;
         if (lastCal_.valid) applyCalibration(lastCal_);
+    }
+    // The audio callback only bumps atomics (no IO, no locks): write the increments here, ten
+    // seconds apart, so a choppy voice leaves a trace in the log.
+    if (now_ - statsCheckedAt_ >= 10.0) {
+        statsCheckedAt_ = now_;
+        const MeterSnapshot m = audio.meters();
+        if (m.underruns > statsUnderruns_)
+            logf(LogLevel::Info, "audio", "stats underruns +%u total=%u cpu=%.1f%% latency=%.0fms jitter=%.0fms", m.underruns - statsUnderruns_,
+                 m.underruns, m.cpu * 100.0f, m.latencyMs, m.jitterMs);
+        statsUnderruns_ = m.underruns;
+    }
+    if (deviceNotice_ != deviceNoticeLogged_) {
+        deviceNoticeLogged_ = deviceNotice_;
+        if (!deviceNotice_.empty()) logf(LogLevel::Warn, "audio", "device notice: %s", deviceNotice_.c_str());
     }
     // hotkey capture results
     if (capTarget_) {
@@ -761,6 +857,20 @@ void App::drawBanners() {
         banner(kErr, std::string("⚠ ") + audioError_);
         ImGui::SameLine();
         if (ImGui::SmallButton(TR("重试", "Retry"))) { chooseDefaultDevices(false); restartAudio(); }
+    }
+    if (!crashNotice_.empty()) {
+        banner(kWarn, TR("上次运行异常退出，已在本机保存崩溃转储（不会上传）。", "The last run ended unexpectedly. A crash dump was saved on this PC (never uploaded)."));
+        ImGui::SameLine();
+        if (ImGui::SmallButton(TR("打开日志文件夹##crash", "Open logs folder##crash"))) {
+            const std::string dir = logsFolder();
+            if (!dir.empty()) openFolder(dir);
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton(TR("知道了##crash", "OK##crash"))) {
+            s.lastCrashAck = crashNotice_;
+            crashNotice_.clear();
+            markDirty();
+        }
     }
     if (!deviceNotice_.empty()) {
         banner(kWarn, deviceNotice_);
@@ -1492,6 +1602,66 @@ void App::drawSettingsTab() {
     }
 }
 
+// Diagnostics bundle: system, devices, link and AI state plus the settings file, zipped next to the
+// logs. No recordings and no models (diagbundle.cpp leaves them out); nothing leaves this PC.
+void App::makeDiagnosticsBundle() {
+    const std::string base = configDirectory();
+    BundleInput in;
+    in.baseDir = base;
+    in.appVersion = kAppVersion;
+#ifdef _WIN32
+    const std::string display = windowsVersionValue(L"DisplayVersion"), build = windowsVersionValue(L"CurrentBuild"),
+                      ubr = windowsVersionValue(L"UBR");
+    in.systemInfo = fmt("QianSheng %s\nOS: Windows %s (build %s.%s)\nArchitecture: %s\nDPI scale: %.2f\nConfig directory: %s\nLogs directory: %s\nCrash dumps directory: %s\n",
+                        kAppVersion, display.c_str(), build.c_str(), ubr.c_str(), environmentVariable("PROCESSOR_ARCHITECTURE").c_str(), dpi_,
+                        base.c_str(), logDirectory(base.c_str()).c_str(), joinPath(base, "crashes").c_str());
+#else
+    in.systemInfo = fmt("QianSheng %s\nDPI scale: %.2f\nConfig directory: %s\n", kAppVersion, dpi_, base.c_str());
+#endif
+    in.devicesInfo = "backend: " + audio.backendName() + "\n" + audio.formatReport();
+    {
+        const LinkSnapshot snap = chain_.snapshot();
+        const std::vector<LinkNodeStatus> nodes = linkNodes(snap);
+        std::string apps;
+        for (const auto& l : snap.listeners) {
+            const std::string name = l.exe.empty() ? l.display : l.exe;
+            if (name.empty()) continue;
+            if (!apps.empty()) apps += ", ";
+            apps += name;
+        }
+        in.linkInfo = fmt("endpoint: %s\nlisteners: %s\nnodes: microphone=%s voice=%s cable=%s listeners=%s\n", snap.endpointName.c_str(),
+                          apps.empty() ? "none" : apps.c_str(), nodes[0].reason, nodes[1].reason, nodes[2].reason, nodes[3].reason);
+    }
+    // Paths and state codes only: no model files, no training data, no status text (it can hold paths).
+    std::string ai = aiPaths_.envInstalled ? "environment: installed\n" : "environment: not installed\n";
+    ai += fmt("root: %s\nprogram dir: %s\nprogram files found: %s\n", aiPaths_.root.c_str(), aiPaths_.programDir.c_str(),
+              aiPaths_.programFound ? "yes" : "no");
+    if (aiModels_.empty()) ai += "models: none\n";
+    for (const auto& m : aiModels_) ai += fmt("model: %s (index: %s)\n", m.name.c_str(), m.hasIndex ? "yes" : "no");
+    if (aiDoctor_.valid)
+        ai += fmt("doctor: ok=%s cuda=%s weights=%s gpu=%s torch=%s python=%s vram=%.1fGB freeDisk=%.1fGB\n", aiDoctor_.ok ? "yes" : "no",
+                  aiDoctor_.cuda ? "yes" : "no", aiDoctor_.weightsOk ? "yes" : "no", aiDoctor_.gpu.c_str(), aiDoctor_.torch.c_str(),
+                  aiDoctor_.python.c_str(), aiDoctor_.vramGb, aiDoctor_.freeDiskGb);
+    else ai += "doctor: not run\n";
+    const AiStatus st = ai_.status();
+    ai += fmt("worker: state=%s block=%dms latency=%.0fms late=%llu dropped=%llu\n", aiStateName(st.state), st.blockMs, st.latencyMs,
+              (unsigned long long)st.late, (unsigned long long)st.dropped);
+    in.aiInfo = ai;
+    std::string settingsText;
+    if (readFile(joinPath(base, "QianSheng.json"), settingsText)) in.settingsJson = settingsText;  // redacted by the bundle
+    in.aiRoot = aiPaths_.root;
+    in.userProfile = environmentVariable("USERPROFILE");
+    const BundleResult r = createDiagnosticsBundle(in);
+    if (r.ok) {
+        bundleShown_ = true;
+        toast(fmt(TR("诊断包已保存：%s", "Diagnostics bundle saved: %s"), r.path.c_str()));
+        logf(LogLevel::Info, "diag", "bundle created: %s (%d files, %llu bytes)", r.path.c_str(), r.files, (unsigned long long)r.bytes);
+    } else {
+        toast(fmt(TR("诊断包生成失败：%s", "Could not create the diagnostics bundle: %s"), r.error.c_str()));
+        logf(LogLevel::Error, "diag", "bundle failed: %s", r.error.c_str());
+    }
+}
+
 void App::drawDiagnosticsSection() {
     ImGui::SeparatorText(TR("诊断", "Diagnostics"));
     ImGui::TextWrapped("%s", TR("变声效果不对、声音断续或没声音时：点下面的按钮，然后对着麦克风正常说话 10 秒。会在程序目录的 diagnostics 文件夹里保存原始麦克风录音、变声后的声音和一份报告，方便排查。",
@@ -1508,6 +1678,27 @@ void App::drawDiagnosticsSection() {
             if (!diag_.folder.empty() && ImGui::Button(TR("打开诊断文件夹", "Open diagnostics folder"))) openFolder(diag_.folder);
         }
     }
+    // Logs, crash dumps and the bundle (v1.4.0): all local, nothing is uploaded.
+    if (ImGui::Button(TR("打包诊断信息", "Create diagnostics bundle"))) makeDiagnosticsBundle();
+    if (bundleShown_) {
+        ImGui::SameLine();
+        if (ImGui::Button(TR("打开诊断文件夹##bundle", "Open diagnostics folder##bundle"))) openFolder(joinPath(configDirectory(), "diagnostics"));
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(TR("打开日志文件夹##diag", "Open logs folder##diag"))) {
+        const std::string dir = logsFolder();
+        if (!dir.empty()) openFolder(dir);
+    }
+    ImGui::SameLine();
+    if (ImGui::Button(TR("清除日志和崩溃转储", "Clear logs and crash dumps"))) {
+        const std::string dir = logsFolder();
+        const auto removed = dir.empty() ? 0 : cleanLogs(dir.c_str(), true);
+        toast(fmt(TR("已删除 %lld 个日志和崩溃转储文件", "Deleted %lld log and crash dump files"), (long long)removed));
+    }
+    ImGui::PushStyleColor(ImGuiCol_Text, kDim);
+    ImGui::TextWrapped("%s", TR("日志、崩溃转储和诊断包只保存在本机，不联网、不上传；诊断包不含录音和模型。",
+                                "Logs, crash dumps and the diagnostics bundle stay on this PC: no network, no upload. The bundle contains no recordings and no models."));
+    ImGui::PopStyleColor();
     ImGui::TextColored(kWarn, "%s", TR("注意：诊断录音包含你的原声，只保存在本机。发给别人之前请确认你愿意分享。",
                                       "Note: the recordings contain your own voice and stay on this PC. Only share them if you are comfortable with that."));
     if (ImGui::Button(TR("删除全部诊断录音", "Delete all diagnostics recordings"))) {

@@ -81,6 +81,7 @@ struct AppSettings {
     bool trayHintShown = false;
     std::vector<std::string> linkTipsShown;  // programs we already showed the "receiving your changed voice" tip for
     bool diagAutoClean = true;  // delete diagnostics recordings older than 30 days
+    std::string lastCrashAck;     // crash dump (file name) the user already acknowledged, "" = none
     int windowW = 0, windowH = 0;
     // AI voice
     AiSettings ai;

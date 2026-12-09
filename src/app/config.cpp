@@ -268,6 +268,7 @@ void applySettings(const json& j, AppSettings& s) {
     s.closeToTray = getBool(j, "closeToTray", true);
     s.trayHintShown = getBool(j, "trayHintShown", false);
     s.diagAutoClean = getBool(j, "diagAutoClean", true);
+    s.lastCrashAck = getStr(j, "lastCrashAck", s.lastCrashAck, 256);
     s.windowW = getInt(j, "windowW", 0, 0, 20000);
     s.windowH = getInt(j, "windowH", 0, 0, 20000);
     if (const json* a = getObj(j, "ai")) {
@@ -482,6 +483,7 @@ bool saveSettings(const AppSettings& s, const std::string& path) {
         sanitizeLinkTips(linkTips);
         setKnown(j, "linkTipsShown", linkTips);
         setKnown(j, "diagAutoClean", s.diagAutoClean);
+        setKnown(j, "lastCrashAck", s.lastCrashAck);
         setKnown(j, "windowW", s.windowW);
         setKnown(j, "windowH", s.windowH);
         AiSettings ai = s.ai;

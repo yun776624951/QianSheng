@@ -2,6 +2,7 @@
 // changed voice"). The rules live in link_status.h; this file only feeds them the current app
 // state and draws the result: the bar under the top bar, the one-time listener tips and the
 // self check on the Devices page.
+#include "applog.h"
 #include "app.h"
 #include <algorithm>
 #include <cctype>
@@ -28,6 +29,16 @@ std::string fmt(const char* f, ...) {
     std::vsnprintf(b, sizeof b, f, ap);
     va_end(ap);
     return b;
+}
+
+// One log line, printf-style. Never called from the audio callback (it does file IO).
+void logf(LogLevel level, const char* tag, const char* f, ...) {
+    char b[1024];
+    va_list ap;
+    va_start(ap, f);
+    std::vsnprintf(b, sizeof b, f, ap);
+    va_end(ap);
+    logLine(level, tag, b);
 }
 
 const ImVec4& levelColor(LinkLevel level) {
@@ -158,9 +169,26 @@ void App::chainTick(double) {
     // The device the changed voice really goes to: the selected one, or the Windows default
     // when the app follows it. Cheap (one string compare), so it runs every tick.
     const std::string name = s.outputDevice.empty() ? audio.defaultPlaybackName() : s.outputDevice;
-    if (name == chainDevice_) return;
-    chainDevice_ = name;
-    chain_.setPlaybackDevice(name);
+    if (name != chainDevice_) {
+        chainDevice_ = name;
+        chain_.setPlaybackDevice(name);
+    }
+    // Who is listening, whenever the set of programs or the endpoint changes. Sorted: the order
+    // the sessions come back in is not stable.
+    const LinkSnapshot snap = chain_.snapshot();
+    std::vector<std::string> apps = listenerNames(snap);
+    std::sort(apps.begin(), apps.end());
+    std::string key = snap.endpointName;
+    for (const auto& a : apps) key += "\n" + a;
+    if (chainLogged_ && key == chainLogKey_) return;
+    chainLogged_ = true;
+    chainLogKey_ = key;
+    std::string list;
+    for (size_t i = 0; i < apps.size(); ++i) {
+        if (i) list += ",";
+        list += apps[i];
+    }
+    logf(LogLevel::Info, "link", "listeners %s endpoint=%s", list.empty() ? "none" : list.c_str(), snap.endpointName.c_str());
 }
 
 std::vector<LinkNodeStatus> App::linkNodes(const LinkSnapshot& snap) const {

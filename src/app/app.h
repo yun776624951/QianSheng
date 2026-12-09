@@ -93,6 +93,7 @@ private:
     const AudioDeviceInfo* playbackInfo(const std::string& name) const;
     std::string monitorDeviceShown() const;  // what the monitor really plays on
     void drawDiagnosticsSection();
+    void makeDiagnosticsBundle();  // zips system/device/link/AI state + settings for support (no recordings, no models)
 
     // ui pieces
     void setupStyle();
@@ -182,6 +183,11 @@ private:
     bool autostart_ = false;
     bool confirmReset_ = false;
     std::string deviceNotice_;
+    std::string deviceNoticeLogged_;    // device notice already written to the log
+    std::string crashNotice_;          // crash dump (file name) the user has not acknowledged yet
+    bool bundleShown_ = false;          // a diagnostics bundle was created this session
+    unsigned statsUnderruns_ = 0;      // underrun counter at the last log line
+    double statsCheckedAt_ = -1e9;     // when the audio counters were last read
     bool calibNotice_ = false;       // old measurement was discarded: ask for a new one
     bool monWarnDismissed_ = false;  // "monitor is on loudspeakers" banner closed this session
     double micPrivacyCheckedAt_ = -1e9;
@@ -213,10 +219,15 @@ private:
     char aiRootBuf_[512] = {0};
     std::string aiNotice_;            // outcome of the last finished task
     bool aiNoticeError_ = false;
+    int aiLogState_ = -1;              // ai_.status() state/errorCode/stalled at the last log line
+    bool aiLogStalled_ = false;
+    std::string aiLogError_;
 
     // link chain
     LinkMonitor chain_;            // who is listening to the changed voice; polls on its own thread
     std::string chainDevice_;      // playback device the monitor was last told about
+    std::string chainLogKey_;      // endpoint + sorted listener names at the last log line
+    bool chainLogged_ = false;    // the first snapshot is logged too (the baseline for "nobody is listening")
 };
 
 }  // namespace qs

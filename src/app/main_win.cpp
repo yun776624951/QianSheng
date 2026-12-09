@@ -9,11 +9,14 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include <shellapi.h>
+#include <cstdio>
 #include <string>
 #include "../../third_party/imgui/imgui.h"
 #include "../../third_party/imgui/imgui_impl_dx11.h"
 #include "../../third_party/imgui/imgui_impl_win32.h"
 #include "app.h"
+#include "applog.h"
+#include "crashdump.h"
 #include "hotkeys.h"
 #include "platform.h"
 
@@ -231,6 +234,19 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     ImGui_ImplWin32_EnableDpiAwareness();
     const float dpi = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY));
 
+    // Diagnostics before anything else can fail. configDirectory() probes the disk once and caches
+    // the result here, so the crash handler is never the first caller.
+    const std::string base = qs::configDirectory();
+    const std::string logDir = qs::logDirectory(base.c_str());
+    if (!logDir.empty()) qs::logStart(logDir.c_str(), qs::kAppVersion);
+    if (!qs::installCrashHandler(qs::joinPath(base, "crashes"))) qs::logLine(qs::LogLevel::Warn, "app", "crash handler not installed");
+    {
+        char line[1024];
+        std::snprintf(line, sizeof line, "start version=%s minimized=%d dpi=%.2f base=%s logs=%s", qs::kAppVersion, (int)startMinimized, dpi,
+                      base.c_str(), logDir.c_str());
+        qs::logLine(qs::LogLevel::Info, "app", line);
+    }
+
     WNDCLASSEXW wc = {sizeof(wc)};
     wc.style = CS_CLASSDC;
     wc.lpfnWndProc = wndProc;
@@ -254,6 +270,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     if (!createDevice(hwnd)) {
         cleanupDevice();
         MessageBoxW(nullptr, L"无法初始化 Direct3D 11。\nDirect3D 11 is required.", L"QianSheng", MB_ICONERROR);
+        qs::logLine(qs::LogLevel::Error, "app", "exit: Direct3D 11 could not be initialized");
+        qs::logStop();
         return 1;
     }
 
@@ -344,6 +362,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
                 break;
             }
             if (app.saveNow()) break;
+            qs::logLine(qs::LogLevel::Warn, "settings", "save retry failed");
         }
         if (exiting) break;
     }
@@ -356,5 +375,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     DestroyWindow(hwnd);
     UnregisterClassW(kClassName, hInst);
     if (mutex) { ReleaseMutex(mutex); CloseHandle(mutex); }
+    qs::logLine(qs::LogLevel::Info, "app", "exit");
+    qs::logStop();
     return 0;
 }
