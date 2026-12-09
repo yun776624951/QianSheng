@@ -20,6 +20,7 @@
 #else
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <filesystem>
 #endif
 
 namespace qs {
@@ -382,7 +383,13 @@ bool copyFile(const std::string& from, const std::string& to) {
     return (bool)out;
 }
 std::vector<std::string> listSubdirectories(const std::string&) { return {}; }
-bool removeDirectoryTree(const std::string&) { return false; }
+bool removeDirectoryTree(const std::string& dir) {
+    if (dir.size() < 4) return false;  // never a root, as on Windows
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec) || ec) return false;  // nothing to remove
+    std::filesystem::remove_all(dir, ec);
+    return !ec;
+}
 double ageSeconds(const std::string&) { return -1.0; }
 std::vector<std::string> listFiles(const std::string&) { return {}; }
 long long fileSize(const std::string& p) {

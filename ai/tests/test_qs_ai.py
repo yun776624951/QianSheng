@@ -315,8 +315,11 @@ class ImportTests(unittest.TestCase):
 
                 def failing_copyfile(src, dst):
                     src = Path(src)
-                    if (failing_file == "model" and src == source) or (
-                        failing_file == "index" and src == index
+                    # import_model resolves its arguments, so compare the resolved paths: on a
+                    # runner whose temp directory is an 8.3 short name (RUNNER~1) the raw path
+                    # never matches and the simulated failure is skipped.
+                    if (failing_file == "model" and src == source.resolve()) or (
+                        failing_file == "index" and src == index.resolve()
                     ):
                         raise OSError("simulated copy failure")
                     return real_copyfile(src, dst)
