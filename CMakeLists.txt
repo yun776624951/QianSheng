@@ -5,7 +5,7 @@
 # On non-Windows hosts only the DSP/config libraries and the tests are built (CI, sanitizers).
 cmake_minimum_required(VERSION 3.16)
 # The ONLY place the version is defined; version.h, the .rc and the manifest are generated from it.
-project(QianSheng VERSION 1.4.0 LANGUAGES C CXX)
+project(QianSheng VERSION 1.5.0 LANGUAGES C CXX)
 
 option(QS_BUILD_TESTS "Build the automated tests (ctest)" ON)
 
@@ -46,7 +46,8 @@ target_link_libraries(qs_dsp PUBLIC rnnoise)
 
 # Settings/presets + small OS helpers (platform.cpp has portable stubs off Windows).
 add_library(qs_appcore STATIC src/app/config.cpp src/app/platform.cpp src/app/link_monitor.cpp
-  src/app/applog.cpp src/app/zipwriter.cpp src/app/diagbundle.cpp src/app/crashdump.cpp)
+  src/app/applog.cpp src/app/zipwriter.cpp src/app/diagbundle.cpp src/app/crashdump.cpp
+  src/app/preview.cpp)
 target_include_directories(qs_appcore PUBLIC src ${QS_GEN_DIR})
 target_link_libraries(qs_appcore PUBLIC qs_dsp)
 if(WIN32)
@@ -87,7 +88,7 @@ if(WIN32)
   add_executable(QianSheng WIN32
     src/app/miniaudio_impl.c src/app/audio_engine.cpp src/app/soundboard.cpp
     src/app/hotkeys.cpp src/app/app.cpp src/app/ai_page.cpp src/app/main_win.cpp src/app/diagnostics.cpp
-    src/app/chain_bar.cpp
+    src/app/chain_bar.cpp src/app/preview_ui.cpp
     ${QS_GEN_DIR}/app.rc)
   target_link_libraries(QianSheng PRIVATE qs_ai qs_appcore qs_dsp imgui
     d3d11 d3dcompiler dxgi dwmapi imm32 shell32 comdlg32 advapi32 winmm user32 ole32 uuid)
@@ -150,7 +151,7 @@ message(STATUS "ai/: ${qs_count} file(s) next to QianSheng.exe")
     add_executable(qs_ui_shot EXCLUDE_FROM_ALL tools/ui_shot_win.cpp
       src/app/miniaudio_impl.c src/app/audio_engine.cpp src/app/soundboard.cpp
       src/app/hotkeys.cpp src/app/app.cpp src/app/ai_page.cpp src/app/diagnostics.cpp
-      src/app/chain_bar.cpp)
+      src/app/chain_bar.cpp src/app/preview_ui.cpp)
     target_compile_definitions(qs_ui_shot PRIVATE QS_UI_PREVIEW _CRT_SECURE_NO_WARNINGS)
     target_compile_options(qs_ui_shot PRIVATE /utf-8 /W3 /permissive-)
     target_link_libraries(qs_ui_shot PRIVATE qs_ai qs_appcore qs_dsp imgui
@@ -213,6 +214,15 @@ if(QS_BUILD_TESTS)
     set_tests_properties(test_ai_real_worker PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     if(WIN32)
       target_link_libraries(test_ai_real_worker PRIVATE winmm)
+    endif()
+  endif()
+  if(TARGET test_preview_device)
+    # needs a playback device; off Windows the test returns 77 itself, and CTest needs to be told that is a skip
+    set_tests_properties(test_preview_device PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+    # the device layer is not part of qs_appcore: build it into this test only
+    target_sources(test_preview_device PRIVATE src/app/miniaudio_impl.c src/app/audio_engine.cpp src/app/soundboard.cpp)
+    if(WIN32)
+      target_link_libraries(test_preview_device PRIVATE winmm)
     endif()
   endif()
   if(TARGET test_crashdump)

@@ -7,9 +7,11 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include "../../third_party/miniaudio.h"
 #include "calibration_channel.h"
 #include "channel_picker.h"
+#include "preview.h"
 #include "ring_buffer.h"
 
 namespace qs {
@@ -40,6 +42,28 @@ AudioDeviceInfo classify(const ma_device_info& mi, bool capture) {
         d.virtualCable = vac;
     }
     return d;
+}
+
+constexpr std::size_t kPvSeconds = 5;  // length of a preview take (and of the input tap)
+constexpr int kPvSlots = 3;              // processed buffers kept alive for the mixer's cross-fades
+
+const ma_device_id* findId(const std::vector<ma_device_info>& v, const std::string& name) {
+    if (name.empty()) return nullptr;
+    for (const auto& i : v) if (name == i.name) return &i.id;
+    return nullptr;
+}
+
+// The monitor device: the configured one, else the Windows default - except when that default is
+// a virtual cable: then a real device is picked explicitly. `follows` = the stream follows the default.
+const ma_device_id* monitorDeviceId(const AudioEngine& e, const std::vector<ma_device_info>& playInfo, const std::string& name,
+                                    bool& follows) {
+    const ma_device_id* id = findId(playInfo, name);
+    follows = id == nullptr;
+    if (!id && e.defaultPlaybackIsVirtual()) {
+        id = findId(playInfo, e.bestRealPlayback());
+        follows = false;
+    }
+    return id;
 }
 
 }  // namespace
@@ -101,6 +125,22 @@ struct AudioEngine::Impl {
     DiagCapture diag;
     size_t diagCap = 0, diagPos = 0;
     std::atomic<float> diagProgress{0.0f};
+
+    // A/B preview (preview.h): the capture thread fills the tap, the monitor thread mixes the take
+    // in, the UI thread owns the buffers and hands them to the mixer.
+    InputTap tap;
+    // The tap drops its oldest samples from the producer side when it is full, which would race
+    // with take(): the capture thread must not write while the UI thread copies the take out.
+    // Both sides store first and load second, so these need sequential consistency.
+    std::atomic<bool> tapHold{false};  // UI thread: keep the capture thread off the tap
+    std::atomic<bool> tapBusy{false};  // capture thread: inside the callback
+    PreviewMixer mixer;
+    std::vector<float> pvOrig, pvProc[kPvSlots];
+    int pvSlot = 1;                      // next processed slot to write (UI thread)
+    std::atomic<bool> pvActive{false};   // a take is wanted; the audio thread ends it at the last sample
+    std::atomic<bool> pvAudible{false};  // audio thread: the fade back to the live monitor is still running
+    bool pvOwnsMon = false;              // the monitor device was opened for the preview alone
+    float pvMix_ = 0.0f;                 // audio thread only
 #ifdef QS_UI_PREVIEW
     std::vector<float> testIn, testBuf;
     size_t testPos = 0;
@@ -108,6 +148,9 @@ struct AudioEngine::Impl {
 };
 
 namespace {
+
+constexpr int kPvBlock = 2048;            // preview read chunk (stack buffer)
+constexpr float kPvStep = 1.0f / 480.0f;  // 10 ms cross-fade at 48 kHz
 
 void onNotification(const ma_device_notification* n) {
     auto* d = (AudioEngine::Impl*)n->pDevice->pUserData;
@@ -119,6 +162,7 @@ void onNotification(const ma_device_notification* n) {
 void captureCallback(ma_device* dev, void*, const void* pInput, ma_uint32 frameCount) {
     auto* d = (AudioEngine::Impl*)dev->pUserData;
     if (!d || !pInput) return;
+    d->tapBusy.store(true);
     const auto t0 = std::chrono::steady_clock::now();
     const float* raw = (const float*)pInput;
     const int ch = std::max(1, (int)dev->capture.channels);
@@ -160,6 +204,7 @@ void captureCallback(ma_device* dev, void*, const void* pInput, ma_uint32 frameC
     while (off < frameCount) {
         const int n = (int)std::min<ma_uint32>(frameCount - off, (ma_uint32)d->outBuf.size());
         for (int i = 0; i < n && allZero; ++i) if (in[off + (ma_uint32)i] != 0.0f) allZero = false;
+        if (!d->tapHold.load()) d->tap.write(in + off, (size_t)n);  // rolling copy for the preview: memory only, lock-free
         const bool sfx = d->sb.render(d->sfxBuf.data(), n);
         d->engine.process(in + off, d->outBuf.data(), n, sfx ? d->sfxBuf.data() : nullptr);
         const bool open = !d->muted.load(std::memory_order_relaxed) &&
@@ -237,6 +282,7 @@ void captureCallback(ma_device* dev, void*, const void* pInput, ma_uint32 frameC
     const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     d->cpuAvg += 0.05 * (dt / std::max(1e-6, (double)blockSec) - d->cpuAvg);
     d->mCpu.store((float)d->cpuAvg);
+    d->tapBusy.store(false);
 }
 
 void playbackCallback(ma_device* dev, void* pOutput, const void*, ma_uint32 frameCount) {
@@ -244,8 +290,54 @@ void playbackCallback(ma_device* dev, void* pOutput, const void*, ma_uint32 fram
     float* out = (float*)pOutput;
     if (!d || !out) return;
     const int ch = (int)dev->playback.channels;
-    if (dev == &d->mainOut) d->readMain.read(out, (int)frameCount, ch, 1.0f);
-    else d->readMon.read(out, (int)frameCount, ch, d->monVol.load(std::memory_order_relaxed));
+    if (dev == &d->mainOut) {
+        d->readMain.read(out, (int)frameCount, ch, 1.0f);
+    } else {
+        const float monVol = d->monVol.load(std::memory_order_relaxed);
+        d->readMon.read(out, (int)frameCount, ch, monVol);
+        // A/B preview: cross-fade (10 ms each way) between the live monitor and the recorded take.
+        // Nothing at all happens while no take is active and the fade-out is over, so live
+        // monitoring stays bit-identical.
+        if (!d->pvActive.load(std::memory_order_acquire) && d->pvMix_ <= 0.0f) return;
+        float buf[kPvBlock];
+        const int n = (int)frameCount;
+        for (int done = 0; done < n;) {
+            const int k = std::min(n - done, (int)kPvBlock);
+            std::memset(buf, 0, sizeof(float) * (size_t)k);  // read() may return false without writing
+            if (!d->mixer.read(buf, k, monVol)) d->pvActive.store(false, std::memory_order_release);  // take is over
+            const bool rising = d->pvActive.load(std::memory_order_acquire);
+            float mix = d->pvMix_;
+            for (int i = 0; i < k; ++i) {
+                mix = rising ? std::min(1.0f, mix + kPvStep) : std::max(0.0f, mix - kPvStep);
+                const float live = 1.0f - mix, take = buf[i] * mix;
+                float* f = out + (size_t)(done + i) * (size_t)ch;
+                for (int c = 0; c < ch; ++c) f[c] = f[c] * live + take;
+            }
+            d->pvMix_ = mix;
+            done += k;
+        }
+        d->pvAudible.store(d->pvMix_ > 0.0f, std::memory_order_relaxed);
+    }
+}
+
+// Playback device configuration, shared by the live monitor and the preview-only monitor.
+ma_device_config playConfig(AudioEngine::Impl* d, const ma_device_id* id) {
+    ma_device_config c = ma_device_config_init(ma_device_type_playback);
+    c.playback.pDeviceID = id;
+    c.playback.format = ma_format_f32;
+    c.playback.channels = 2;
+    c.playback.shareMode = ma_share_mode_shared;
+    c.sampleRate = 48000;
+    c.periodSizeInFrames = (ma_uint32)d->playPeriod;
+    c.performanceProfile = ma_performance_profile_low_latency;
+    // Keep Windows IAudioClient3 low-latency shared mode active on 44.1 kHz hardware devices
+    // (AUTOCONVERTPCM forces WASAPI back to legacy higher-latency buffering).
+    c.wasapi.noAutoConvertSRC = MA_TRUE;
+    c.dataCallback = playbackCallback;
+    c.notificationCallback = onNotification;
+    c.pUserData = d;
+    c.noPreSilencedOutputBuffer = MA_TRUE;
+    return c;
 }
 
 }  // namespace
@@ -255,6 +347,10 @@ AudioEngine::AudioEngine() : d_(new Impl) {
     d_->sfxBuf.assign(4096, 0.0f);
     d_->zeros.assign(4096, 0.0f);
     d_->monoIn.assign(1 << 17, 0.0f);
+    // The mixer keeps raw pointers into these: reserving the take length (5 s) means a new take
+    // or re-render never reallocates underneath the audio thread.
+    d_->pvOrig.reserve(kPvSeconds * 48000);
+    for (auto& b : d_->pvProc) b.reserve(kPvSeconds * 48000);
 }
 
 AudioEngine::~AudioEngine() {
@@ -388,10 +484,17 @@ std::string AudioEngine::backendName() const { return d_->ctxOk ? ma_get_backend
 
 void AudioEngine::stop() {
     Impl& d = *d_;
+    // A take must not outlive the devices: end the preview before anything is closed.
+    d.pvActive.store(false, std::memory_order_release);
+    d.mixer.stop();
+    if (d.pvOwnsMon) { d.pvOwnsMon = false; d.actMon.clear(); }
     d.stopping.store(true);
     if (d.capOk) { ma_device_uninit(&d.cap); d.capOk = false; }
     if (d.mainOk) { ma_device_uninit(&d.mainOut); d.mainOk = false; }
     if (d.monOk) { ma_device_uninit(&d.mon); d.monOk = false; }
+    d.pvMix_ = 0.0f;  // no callback can run any more: there is nothing left to fade
+    d.tapHold.store(false);
+    d.pvAudible.store(false, std::memory_order_relaxed);
     d.cal.abandon(d.engine);  // no callback can run now: an unfinished measurement is reported as failed
     d.isRunning = false;
     d.stopping.store(false);
@@ -403,22 +506,12 @@ bool AudioEngine::start(const AudioConfig& cfg, std::string& error) {
     Impl& d = *d_;
     if (!d.ctxOk) { error = "no audio context"; return false; }
     d.cfg = cfg;
-    auto findId = [](const std::vector<ma_device_info>& v, const std::string& name) -> const ma_device_id* {
-        if (name.empty()) return nullptr;
-        for (const auto& i : v) if (name == i.name) return &i.id;
-        return nullptr;
-    };
     // "" = follow the Windows default device (miniaudio re-routes automatically when it changes),
     // except when the default is a virtual cable: then a real device is picked explicitly.
     const ma_device_id* inId = findId(d.capInfo, cfg.input);
     if (!inId && defaultCaptureIsRisky()) inId = findId(d.capInfo, defaultCaptureName());
     const ma_device_id* outId = findId(d.playInfo, cfg.output);
-    const ma_device_id* monId = findId(d.playInfo, cfg.monitor);
-    d.monFollows = monId == nullptr;
-    if (!monId && defaultPlaybackIsVirtual()) {
-        monId = findId(d.playInfo, bestRealPlayback());
-        d.monFollows = false;
-    }
+    const ma_device_id* monId = monitorDeviceId(*this, d.playInfo, cfg.monitor, d.monFollows);
 
     // RNNoise wants 10 ms frames; only drop to 5 ms periods when it is off.
     d.capPeriod = (cfg.lowLatency && !cfg.denoise) ? 240 : 480;
@@ -436,6 +529,7 @@ bool AudioEngine::start(const AudioConfig& cfg, std::string& error) {
     d.outGateGain = 1.0f;
     d.ringMain.init(1 << 15);
     d.ringMon.init(1 << 15);
+    d.tap.init((double)kPvSeconds);  // last 5 s of microphone input, for the preview
     // Start lean (one period + 3 ms); the reader grows it automatically if the system needs more.
     const int target = std::max(d.capPeriod, d.playPeriod) + 144;
     d.readMain.init(&d.ringMain, target, target + 4800);
@@ -445,29 +539,11 @@ bool AudioEngine::start(const AudioConfig& cfg, std::string& error) {
     d.deviceLost.store(false);
     d.picker.reset();
 
-    auto playCfg = [&](const ma_device_id* id) {
-        ma_device_config c = ma_device_config_init(ma_device_type_playback);
-        c.playback.pDeviceID = id;
-        c.playback.format = ma_format_f32;
-        c.playback.channels = 2;
-        c.playback.shareMode = ma_share_mode_shared;
-        c.sampleRate = 48000;
-        c.periodSizeInFrames = (ma_uint32)d.playPeriod;
-        c.performanceProfile = ma_performance_profile_low_latency;
-        // Keep Windows IAudioClient3 low-latency shared mode active on 44.1 kHz hardware devices
-        // (AUTOCONVERTPCM forces WASAPI back to legacy higher-latency buffering).
-        c.wasapi.noAutoConvertSRC = MA_TRUE;
-        c.dataCallback = playbackCallback;
-        c.notificationCallback = onNotification;
-        c.pUserData = &d;
-        c.noPreSilencedOutputBuffer = MA_TRUE;
-        return c;
-    };
     // Without a virtual cable there is no main output at all: 1.0.1 sent the changed voice to the
     // default (usually loudspeaker) device, where the microphone picked it up again. The monitor
     // (headphones) is then the only way to preview it.
     if (cfg.mainOutputEnabled) {
-        ma_device_config pc = playCfg(outId);
+        ma_device_config pc = playConfig(&d, outId);
         if (ma_device_init(&d.ctx, &pc, &d.mainOut) != MA_SUCCESS) { error = "output"; stop(); return false; }
         d.mainOk = true;
     }
@@ -480,7 +556,7 @@ bool AudioEngine::start(const AudioConfig& cfg, std::string& error) {
     const std::string outName = d.mainOk ? playName(outId) : std::string();
     d.monFailed = false;
     if (cfg.monitorOn && !(outName.size() && outName == playName(monId))) {
-        ma_device_config mc = playCfg(monId);
+        ma_device_config mc = playConfig(&d, monId);
         if (ma_device_init(&d.ctx, &mc, &d.mon) == MA_SUCCESS) d.monOk = true;
         else d.monFailed = true;
     }
@@ -579,6 +655,104 @@ void AudioEngine::setTestInput(const std::vector<float>& x) { d_->testIn = x; d_
 #endif
 
 bool AudioEngine::consumeDeviceLost() { return d_->deviceLost.exchange(false); }
+
+bool AudioEngine::takeTap(std::vector<float>& out, double seconds) {
+    Impl& d = *d_;
+    if (!d.isRunning) return false;
+    // Hold the capture thread off the tap for the few microseconds the copy takes; a callback that
+    // is already inside must finish first. Bounded: a wedged audio thread must not block the UI.
+    d.tapHold.store(true);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    while (d.tapBusy.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    const double s = std::min(std::max(0.0, seconds), (double)kPvSeconds);  // the tap never holds more
+    out = d.tap.take((std::size_t)(s * 48000.0));
+    d.tapHold.store(false);
+    return true;
+}
+
+bool AudioEngine::startPreview(const std::vector<float>& original, const std::vector<float>& processed) {
+    Impl& d = *d_;
+    if (!d.ctxOk || original.empty() || processed.size() != original.size()) return false;
+    // The audio thread may still be fading the previous take out while reading the buffers below:
+    // stop it and give that fade its 10 ms before they are overwritten.
+    if (previewActive()) {
+        stopPreview();
+        for (int i = 0; i < 50 && previewActive(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!d.monOk) {
+        // Monitoring is off: open the monitor device just for the take (same choice as start()).
+        bool follows = false;
+        const ma_device_id* monId = monitorDeviceId(*this, d.playInfo, d.cfg.monitor, follows);
+        ma_device_config mc = playConfig(&d, monId);
+        if (ma_device_init(&d.ctx, &mc, &d.mon) != MA_SUCCESS) return false;
+        // No monitor callback is running, so the jitter buffer can be rebuilt from scratch here:
+        // the engine may never have been started, and the monitor ring would be uninitialised.
+        d.ringMon.init(1 << 15);
+        const int target = std::max(d.capPeriod, d.playPeriod) + 144;
+        d.readMon.init(&d.ringMon, target, target + 4800);
+        d.monOk = true;
+        if (ma_device_start(&d.mon) != MA_SUCCESS) {
+            d.stopping.store(true);  // this uninit is not a "device lost" event
+            ma_device_uninit(&d.mon);
+            d.stopping.store(false);
+            d.monOk = false;
+            return false;
+        }
+        d.pvOwnsMon = true;
+        d.monFollows = follows;
+        d.actMon = d.mon.playback.name;
+    }
+    d.pvOrig = original;
+    d.pvProc[0] = processed;
+    d.pvSlot = 1;
+    d.mixer.setSources(d.pvOrig.data(), d.pvOrig.size(), d.pvProc[0].data());
+    d.mixer.select(0);  // the original goes first
+    d.mixer.start(0);
+    d.pvActive.store(true, std::memory_order_release);
+    return true;
+}
+
+void AudioEngine::setPreviewProcessed(const std::vector<float>& processed) {
+    Impl& d = *d_;
+    if (d.pvOrig.empty() || processed.size() != d.pvOrig.size()) return;
+    // Rotate the slots: the audio thread may still be fading the previous B buffer out (10 ms),
+    // and a re-render is always at least a few tens of milliseconds away.
+    const int slot = d.pvSlot;
+    d.pvSlot = (slot + 1) % kPvSlots;
+    d.pvProc[slot] = processed;
+    d.mixer.setProcessed(d.pvProc[slot].data());
+}
+
+void AudioEngine::selectPreviewSource(int which) { d_->mixer.select(which); }
+
+void AudioEngine::stopPreview() {
+    d_->pvActive.store(false, std::memory_order_release);  // the monitor callback fades the take out
+    d_->mixer.stop();
+}
+
+bool AudioEngine::previewPlaying() const { return d_->mixer.playing(); }
+
+bool AudioEngine::previewActive() const {
+    return d_->pvActive.load(std::memory_order_acquire) || d_->pvAudible.load(std::memory_order_acquire);
+}
+
+float AudioEngine::previewProgress() const {
+    const std::size_t n = d_->pvOrig.size();
+    if (n == 0) return 0.0f;
+    return (float)std::min(d_->mixer.position(), n) / (float)n;
+}
+
+void AudioEngine::pollPreview() {
+    Impl& d = *d_;
+    if (!d.pvOwnsMon || previewActive()) return;
+    // The take and its fade-out are over: give the monitor device back.
+    d.stopping.store(true);  // closing it is not a "device lost" event
+    ma_device_uninit(&d.mon);
+    d.stopping.store(false);
+    d.monOk = false;
+    d.actMon.clear();
+    d.pvOwnsMon = false;
+}
 
 bool AudioEngine::startDiagnostics(float seconds) {
     Impl& d = *d_;

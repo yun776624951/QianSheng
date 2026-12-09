@@ -126,6 +126,19 @@ public:
     float diagnosticsProgress() const;
     bool takeDiagnostics(DiagCapture& out);  // true once, when a finished recording is available
 
+    // Preview (F1): the last `seconds` of microphone input, in memory only. False when not running.
+    bool takeTap(std::vector<float>& out, double seconds);
+    // Starts A/B playback through the monitor device: original first. Opens the monitor device for the
+    // preview when monitoring is off, and closes it again afterwards. False when no playback device could be opened.
+    bool startPreview(const std::vector<float>& original, const std::vector<float>& processed);
+    void setPreviewProcessed(const std::vector<float>& processed);  // same length as the original
+    void selectPreviewSource(int which);                            // 0 original, 1 processed; keeps the position
+    void stopPreview();
+    bool previewPlaying() const;                                    // true while the mixer is playing
+    bool previewActive() const;                                     // true from startPreview until the fade-out finished
+    float previewProgress() const;                                  // 0..1 within the current source
+    void pollPreview();                                             // closes a preview-only monitor device once playback ended
+
 #ifdef QS_UI_PREVIEW
     void setTestInput(const std::vector<float>& mono48k);  // replaces the microphone (tests only)
 #endif
