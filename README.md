@@ -11,6 +11,7 @@
 - 首次启动有设置向导；自动检测虚拟声卡并给出每个软件的设置步骤
 - 链路条：麦克风 → 变声 → 虚拟声卡 → 正在听，一眼看出哪一环出了问题、谁在接收你的变声
 - 运行日志、崩溃转储只保存在本机；「设置 → 诊断」可一键打包诊断信息（不含录音和模型）
+- 一键试听：录 5 秒，自动先播原声再播变声，随时 A/B 切换或换预设重听（录音只在内存里）
 - 中文 / English 界面，深色主题，支持高分屏
 
 > DSP 变声算法本身的延迟约 37 ms（含 AI 降噪），低延迟模式（关 AI 降噪）约 19 ms；整套处理只占一个 CPU 核心的 3% 左右。可选 RVC AI 声线使用独立的本地推理进程；默认请求 300 ms 音频块，启动时自动实测并选用更小的块。本机 RTX 4090 上自动选 80 ms，客户端报告延迟约 202 ms（不含声卡和聊天软件缓冲）。
@@ -95,6 +96,8 @@ Windows 不允许普通程序“假装”成麦克风，所有电脑变声器都
 监听时请戴耳机；麦克风不要选 `CABLE Output` 或“立体声混音”。
 
 **听不出变声 / 变声效果很弱**
+最省事的办法：点顶栏的“试听”，正常说 5 秒话，程序会先播原声、再播变声；播放中可以随时切“原声 / 变声”，点别的预设或改参数会重新渲染同一段录音。试听走监听设备，请戴耳机。
+
 1. 看顶部大按钮是不是“● 变声已开启”，左边选的是不是“原声”（原声 = 不变声）。
 2. **戴耳机监听**。从笔记本外放监听时，你听到的主要是自己的原声，麦克风还会把外放录回去，效果会显得很弱。
 3. 戴着耳机在“声音”页重新测一次嗓音（测量时会自动暂停监听）。
@@ -154,7 +157,7 @@ AI 推理在独立 Python 进程中运行，RVC 权重只通过 `weights_only=Tr
 ### 目录
 ```
 src/dsp/      变声算法（与平台无关）：pitch_tracker / voice_shifter / effects / denoise / voice_engine / presets
-src/app/      Windows 程序：audio_engine(miniaudio) / app(界面) / hotkeys / config / soundboard / platform / main_win / link_monitor(链路会话) / chain_bar(链路条) / applog(运行日志) / crashdump(崩溃转储) / diagbundle + zipwriter(诊断包)
+src/app/      Windows 程序：audio_engine(miniaudio) / app(界面) / hotkeys / config / soundboard / platform / main_win / link_monitor(链路会话) / chain_bar(链路条) / applog(运行日志) / crashdump(崩溃转储) / diagbundle + zipwriter(诊断包) / preview(试听内核) / preview_ui(试听界面)
 ai/            本地 RVC 环境、worker、模型导入/训练/诊断与 Python 测试
 res/          图标、清单、版本信息
 tools/        离线渲染、客观测试(analyze.py)、Linux 界面预览等开发工具
@@ -164,7 +167,7 @@ third_party/  Dear ImGui、miniaudio、RNNoise(v0.1.1，已去掉 VLA 以支持 
 ### 编译与测试
 - **Visual Studio 2019/2022**（勾选“使用 C++ 的桌面开发”）+ CMake：双击 `build.bat`，或
   `cmake -S . -B build-msvc -A x64 && cmake --build build-msvc --config Release`。这是参考发布构建（CI 同样如此），额外启用了 `/DEPENDENTLOADFLAG:0x800`（只从 System32 加载 DLL）、`/guard:cf` 和 `/CETCOMPAT`。
-- **自动化测试**：`ctest --test-dir build-msvc -C Release --output-on-failure`。`tests/test_*.cpp` 每个文件都是独立程序，CMake 会自动收集；覆盖变调精度、恒等透明度与延迟、块大小无关性、全部预设、嗓音测量、损坏/恶意的设置与预设文件、测量线程交接、抖动缓冲长时仿真、DLL 加载路径、链路判定规则和会话监视（后者需要虚拟声卡，没有时按跳过处理）、日志轮转、ZIP 写入、诊断包内容与体积上限、崩溃转储（子进程故意崩溃）。非 Windows 平台只构建 DSP/设置库与测试（CI 在 Linux 上用 ASan/UBSan/TSan 跑）。
+- **自动化测试**：`ctest --test-dir build-msvc -C Release --output-on-failure`。`tests/test_*.cpp` 每个文件都是独立程序，CMake 会自动收集；覆盖变调精度、恒等透明度与延迟、块大小无关性、全部预设、嗓音测量、损坏/恶意的设置与预设文件、测量线程交接、抖动缓冲长时仿真、DLL 加载路径、链路判定规则和会话监视（后者需要虚拟声卡，没有时按跳过处理）、日志轮转、ZIP 写入、诊断包内容与体积上限、崩溃转储（子进程故意崩溃）、试听内核（滚动缓存、离线渲染、混音器）和试听设备冒烟（只播放静音，不打开麦克风；没有播放设备时按跳过处理）。非 Windows 平台只构建 DSP/设置库与测试（CI 在 Linux 上用 ASan/UBSan/TSan 跑）。
 - **AI Python 测试**：在 `ai/` 目录运行 `python -m unittest discover -s tests -v`。真实 worker 测试需额外设置 `QS_TEST_PYTHON`、`QS_TEST_REAL_MODEL`、`QS_TEST_AI_DIR` 和 `QIANSHENG_AI_ROOT`；未配置时 CTest 按跳过处理。它还可以用 `QS_TEST_AUTO_BLOCK=1`（自动选块）、`QS_TEST_BLOCK_MS`（指定块）和 `QS_TEST_SECONDS`（时长）做实时压力。
 - **版本号只在 `CMakeLists.txt` 的 `project(... VERSION x.y.z)` 定义**，`version.h`、资源文件和清单都由模板生成。
 - **在 Linux / macOS 上交叉编译**：`pip install ziglang`，然后 `./build_zig.sh`，输出 `build/win/QianSheng.exe`（不含上述 MSVC 链接加固）。
@@ -173,6 +176,11 @@ third_party/  Dear ImGui、miniaudio、RNNoise(v0.1.1，已去掉 VLA 以支持 
 ---
 
 ## 六、更新记录
+
+**1.5.0**
+- 新增：一键回放试听。点顶栏“试听”录 5 秒，程序自动先播原声、再播变声；播放中可随时切“原声 / 变声”、点“重录”或“停止”，点任何预设或改参数都会重新渲染同一段录音。试听只走监听设备（扬声器会提示戴耳机）；录音只在内存里，不写文件；AI 声线不参与试听。
+- 新增：设备丢失自愈。每 2 秒刷新设备列表并检查实际打开的输入 / 输出 / 监听设备是否还在（连续两次缺失才判定），自动重启失败后按 1 / 3 / 8 秒退避重试 3 次。
+- 测试：试听内核（滚动缓存、离线渲染与参考渲染逐位一致、A/B 切换无跳变）、设备健康判定、试听设备冒烟（只播放静音，不打开麦克风）。
 
 **1.4.0**
 - 新增：运行日志（程序目录或 `%APPDATA%\QianSheng` 下的 `logs` 文件夹，单文件 1 MB、保留 3 份）：启动与退出、设备与音频协商参数、音频重启结果、欠载增量、设置保存失败、AI 状态变化、链路监听变化。
