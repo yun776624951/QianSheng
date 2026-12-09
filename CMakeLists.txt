@@ -5,7 +5,7 @@
 # On non-Windows hosts only the DSP/config libraries and the tests are built (CI, sanitizers).
 cmake_minimum_required(VERSION 3.16)
 # The ONLY place the version is defined; version.h, the .rc and the manifest are generated from it.
-project(QianSheng VERSION 1.2.0 LANGUAGES C CXX)
+project(QianSheng VERSION 1.3.0 LANGUAGES C CXX)
 
 option(QS_BUILD_TESTS "Build the automated tests (ctest)" ON)
 
@@ -45,7 +45,7 @@ target_include_directories(qs_dsp PUBLIC src)
 target_link_libraries(qs_dsp PUBLIC rnnoise)
 
 # Settings/presets + small OS helpers (platform.cpp has portable stubs off Windows).
-add_library(qs_appcore STATIC src/app/config.cpp src/app/platform.cpp)
+add_library(qs_appcore STATIC src/app/config.cpp src/app/platform.cpp src/app/link_monitor.cpp)
 target_include_directories(qs_appcore PUBLIC src ${QS_GEN_DIR})
 target_link_libraries(qs_appcore PUBLIC qs_dsp)
 if(WIN32)
@@ -86,6 +86,7 @@ if(WIN32)
   add_executable(QianSheng WIN32
     src/app/miniaudio_impl.c src/app/audio_engine.cpp src/app/soundboard.cpp
     src/app/hotkeys.cpp src/app/app.cpp src/app/ai_page.cpp src/app/main_win.cpp src/app/diagnostics.cpp
+    src/app/chain_bar.cpp
     ${QS_GEN_DIR}/app.rc)
   target_link_libraries(QianSheng PRIVATE qs_ai qs_appcore qs_dsp imgui
     d3d11 d3dcompiler dxgi dwmapi imm32 shell32 comdlg32 advapi32 winmm user32 ole32 uuid)
@@ -147,7 +148,8 @@ message(STATUS "ai/: ${qs_count} file(s) next to QianSheng.exe")
   if(MSVC)
     add_executable(qs_ui_shot EXCLUDE_FROM_ALL tools/ui_shot_win.cpp
       src/app/miniaudio_impl.c src/app/audio_engine.cpp src/app/soundboard.cpp
-      src/app/hotkeys.cpp src/app/app.cpp src/app/ai_page.cpp src/app/diagnostics.cpp)
+      src/app/hotkeys.cpp src/app/app.cpp src/app/ai_page.cpp src/app/diagnostics.cpp
+      src/app/chain_bar.cpp)
     target_compile_definitions(qs_ui_shot PRIVATE QS_UI_PREVIEW _CRT_SECURE_NO_WARNINGS)
     target_compile_options(qs_ui_shot PRIVATE /utf-8 /W3 /permissive-)
     target_link_libraries(qs_ui_shot PRIVATE qs_ai qs_appcore qs_dsp imgui
@@ -211,6 +213,10 @@ if(QS_BUILD_TESTS)
     if(WIN32)
       target_link_libraries(test_ai_real_worker PRIVATE winmm)
     endif()
+  endif()
+  if(TARGET test_link_monitor)
+    # needs a virtual cable whose capture endpoint is active (VB-CABLE); skipped (77) without one
+    set_tests_properties(test_link_monitor PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endif()
   if(TARGET test_ai_bridge)
     # needs a Python interpreter (QS_TEST_PYTHON) and ai/qs_ai; skipped (77) without them
