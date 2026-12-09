@@ -45,6 +45,8 @@ std::string fmt(const char* f, ...) {
 
 // ============================================================================ setup
 
+App::~App() { aiShutdown(); }
+
 void App::loadSettingsOnce() {
     if (settingsLoaded_) return;
     loadSettings(s);  // never throws; s.loadStatus reports a recovered or reset file
@@ -1050,7 +1052,7 @@ void App::drawVoiceTab() {
 
     if (ImGui::CollapsingHeader(TR("机器人 / 自动修音 / 颤音", "Robot / auto-tune / vibrato"))) {
         ch |= checkRow("robot", TR("机器人（固定音高）", "Robot (fixed pitch)"), &p.robot);
-        if (p.robot) ch |= sliderRow("##robothz", TR("机器人音高", "Robot pitch"), &p.robotHz, 50.0f, 400.0f, "%.0f Hz", 105.0f);
+        if (p.robot) ch |= sliderRow("##robothz", TR("机器人音高", "Robot pitch"), &p.robotHz, 50.0f, 400.0f, "%.0f Hz", 110.0f);
         ch |= checkRow("autotune", TR("自动修音", "Auto-tune"), &p.autotune, TR("把音高吸附到音阶上。“修音速度”= 0 时就是经典电音效果。", "Snaps pitch to a scale. Speed 0 gives the classic hard-tune effect."));
         if (p.autotune) {
             const float labelW = 128.0f * dpi_;

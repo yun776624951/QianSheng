@@ -85,7 +85,6 @@ private:
     float userF0_ = 0.0f;
 
     Biquad hp1_, hp2_;
-    DcBlocker dc_;
     float hpHz_ = -1.0f;
     bool wasChorusOn_ = false, wasEchoOn_ = false, wasReverbOn_ = false;
     Denoiser den_;

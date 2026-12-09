@@ -27,6 +27,7 @@ enum Tab : int { kTabVoice = 0, kTabAi, kTabEffects, kTabNoise, kTabSound, kTabD
 
 class App {
 public:
+    ~App();  // aiShutdown(): the AI worker must be gone before the audio engine is destroyed
     // Reads QianSheng.json once (main_win needs size + language before the window exists).
     void loadSettingsOnce();
     bool init(void* hwnd, float dpiScale, bool fontHasCjk);

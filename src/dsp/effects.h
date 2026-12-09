@@ -303,22 +303,6 @@ private:
     Biquad pre_;
 };
 
-// ---------------------------------------------------------------- DC blocker (~15 Hz at 48 kHz)
-class DcBlocker {
-public:
-    void prepare(float fs) { r_ = std::exp(-kTwoPi * 15.0f / std::max(fs, 8000.0f)); reset(); }
-    void reset() { x1_ = y1_ = 0.0f; }
-    inline float process(float x) {
-        const float y = x - x1_ + r_ * y1_;
-        x1_ = x;
-        y1_ = y;
-        return y;
-    }
-
-private:
-    float r_ = 0.998f, x1_ = 0.0f, y1_ = 0.0f;
-};
-
 // ---------------------------------------------------------------- breath / aspiration noise
 class Breath {
 public:

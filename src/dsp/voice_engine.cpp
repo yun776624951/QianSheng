@@ -60,7 +60,6 @@ void VoiceEngine::prepare(int blockSize, bool lowLatency, bool denoise) {
     denoiseActive_ = denoise;
     const float fs = kFs;
     den_.prepare(blockSize_);
-    dc_.prepare(fs);
     gate_.prepare(fs);
     // Low-latency mode raises the pitch floor (shorter grains); 70 Hz still covers most voices.
     shifter_.prepare(fs, lowLatency, lowLatency ? 70.0f : 55.0f, 900.0f);
@@ -91,7 +90,6 @@ void VoiceEngine::prepare(int blockSize, bool lowLatency, bool denoise) {
 void VoiceEngine::reset() {
     hp1_.reset();
     hp2_.reset();
-    dc_.reset();
     den_.reset();
     gate_.reset();
     shifter_.reset();
@@ -181,7 +179,6 @@ void VoiceEngine::setParams(const VoiceParams& in) {
 void VoiceEngine::resetAfterNonFinite() {
     hp1_.reset();
     hp2_.reset();
-    dc_.reset();
     gate_.reset();
     shifter_.reset();
     dryLine_.clear();
@@ -261,6 +258,9 @@ void VoiceEngine::process(const float* in, float* out, int n, const float* sfx) 
         for (int i = 0; i < len; ++i) blockEnergy += (double)buf_[(size_t)i] * buf_[(size_t)i];
 
         ExternalVoice* ext = ext_.load(std::memory_order_acquire);
+        // The latency is read before process(): the voice may be detached (and its owner gone) while
+        // it runs, so nothing below may dereference ext any more.
+        const int Ls = ext ? clampv(ext->latencySamples(), 0, kMaxExternalLatency) : shifter_.latency();
         if (ext) {
             // Skip full PSOLA + 2048-pt FFT synthesis while an external (AI) voice supplies audio;
             // only keep pitch tracking alive for UI meters and voice calibration.
@@ -269,7 +269,6 @@ void VoiceEngine::process(const float* in, float* out, int n, const float* sfx) 
         } else {
             shifter_.process(buf_.data(), wet_.data(), len);
         }
-        const int Ls = ext ? clampv(ext->latencySamples(), 0, kMaxExternalLatency) : shifter_.latency();
         for (int i = 0; i < len; ++i) dry_[(size_t)i] = dryLine_.process(buf_[(size_t)i], Ls);
 
         const float vTarget = shifter_.voiced() ? 1.0f : 0.0f;
