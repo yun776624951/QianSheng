@@ -10,6 +10,7 @@
 - 音效板（12 个格子，WAV/MP3/FLAC，可绑热键）、全局热键（支持鼠标侧键）、按键说话、监听
 - 首次启动有设置向导；自动检测虚拟声卡并给出每个软件的设置步骤
 - 链路条：麦克风 → 变声 → 虚拟声卡 → 正在听，一眼看出哪一环出了问题、谁在接收你的变声
+- 运行日志、崩溃转储只保存在本机；「设置 → 诊断」可一键打包诊断信息（不含录音和模型）
 - 中文 / English 界面，深色主题，支持高分屏
 
 > DSP 变声算法本身的延迟约 37 ms（含 AI 降噪），低延迟模式（关 AI 降噪）约 19 ms；整套处理只占一个 CPU 核心的 3% 左右。可选 RVC AI 声线使用独立的本地推理进程；默认请求 300 ms 音频块，启动时自动实测并选用更小的块。本机 RTX 4090 上自动选 80 ms，客户端报告延迟约 202 ms（不含声卡和聊天软件缓冲）。
@@ -72,7 +73,7 @@ Windows 不允许普通程序“假装”成麦克风，所有电脑变声器都
 | 噪音在升调后更刺耳，键盘声被一起变声 | 变声**之前**先做 RNNoise AI 降噪；噪声门用 AI 人声检测，只为说话开门 |
 | Discord 的 Krisp 把变声“吃掉”，声音断断续续 / 变机器人 | 向导和教程明确提示关闭；降噪在千声里完成 |
 | VB-Cable 装了也不会用，对方听不到 | 自动识别虚拟声卡并自动选为输出；输出不是虚拟声卡时顶部持续提示；链路条显示正在接收变声的程序；每个软件的设置步骤写在程序里 |
-| 免费版限制声音、订阅收费、广告、要登录、收集数据 | 免费开源（MIT），运行无需账号、无广告；DSP 与 AI 推理均在本地，安装 AI 环境时才需要联网下载依赖和权重 |
+| 免费版限制声音、订阅收费、广告、要登录、收集数据 | 免费开源（MIT），运行无需账号、无广告；DSP 与 AI 推理均在本地，安装 AI 环境时才需要联网下载依赖和权重；日志、崩溃转储和诊断包只保存在本机，不上传 |
 | 系统级驱动 / 钩子卸载后麦克风坏掉，担心反作弊 | 不安装自己的驱动、不注入任何进程、不读写游戏内存；删掉文件夹即卸载 |
 | 选错麦克风造成回路啸叫；蓝牙耳机麦克风音质极差 | 设备列表标出“虚拟线/立体声混音（会形成回路）”和“蓝牙免提（窄带 8–16 kHz）”并给出建议 |
 | 换声音后音量忽大忽小 | 自动音量（与原声响度对齐，±6 dB 内）+ 压缩器 + 防削波限幅器 |
@@ -114,6 +115,9 @@ Windows 不允许普通程序“假装”成麦克风，所有电脑变声器都
 **杀毒软件报毒**
 未签名的新程序常被误报。源码全部公开，可自行编译（见下）。
 
+**怎么反馈问题**
+「设置 → 诊断 → 打包诊断信息」，把 `diagnostics` 文件夹里生成的 zip 发给开发者。包里有运行日志、崩溃转储、设备与系统信息、链路与 AI 状态、脱敏后的设置；不含录音和模型，不会自动上传。
+
 **怎么卸载**
 关闭千声（托盘图标右键 → 退出），删除文件夹即可。VB-CABLE 用其安装包里的 Remove Driver 卸载。
 
@@ -150,7 +154,7 @@ AI 推理在独立 Python 进程中运行，RVC 权重只通过 `weights_only=Tr
 ### 目录
 ```
 src/dsp/      变声算法（与平台无关）：pitch_tracker / voice_shifter / effects / denoise / voice_engine / presets
-src/app/      Windows 程序：audio_engine(miniaudio) / app(界面) / hotkeys / config / soundboard / platform / main_win / link_monitor(链路会话) / chain_bar(链路条)
+src/app/      Windows 程序：audio_engine(miniaudio) / app(界面) / hotkeys / config / soundboard / platform / main_win / link_monitor(链路会话) / chain_bar(链路条) / applog(运行日志) / crashdump(崩溃转储) / diagbundle + zipwriter(诊断包)
 ai/            本地 RVC 环境、worker、模型导入/训练/诊断与 Python 测试
 res/          图标、清单、版本信息
 tools/        离线渲染、客观测试(analyze.py)、Linux 界面预览等开发工具
@@ -160,7 +164,7 @@ third_party/  Dear ImGui、miniaudio、RNNoise(v0.1.1，已去掉 VLA 以支持 
 ### 编译与测试
 - **Visual Studio 2019/2022**（勾选“使用 C++ 的桌面开发”）+ CMake：双击 `build.bat`，或
   `cmake -S . -B build-msvc -A x64 && cmake --build build-msvc --config Release`。这是参考发布构建（CI 同样如此），额外启用了 `/DEPENDENTLOADFLAG:0x800`（只从 System32 加载 DLL）、`/guard:cf` 和 `/CETCOMPAT`。
-- **自动化测试**：`ctest --test-dir build-msvc -C Release --output-on-failure`。`tests/test_*.cpp` 每个文件都是独立程序，CMake 会自动收集；覆盖变调精度、恒等透明度与延迟、块大小无关性、全部预设、嗓音测量、损坏/恶意的设置与预设文件、测量线程交接、抖动缓冲长时仿真、DLL 加载路径、链路判定规则和会话监视（后者需要虚拟声卡，没有时按跳过处理）。非 Windows 平台只构建 DSP/设置库与测试（CI 在 Linux 上用 ASan/UBSan/TSan 跑）。
+- **自动化测试**：`ctest --test-dir build-msvc -C Release --output-on-failure`。`tests/test_*.cpp` 每个文件都是独立程序，CMake 会自动收集；覆盖变调精度、恒等透明度与延迟、块大小无关性、全部预设、嗓音测量、损坏/恶意的设置与预设文件、测量线程交接、抖动缓冲长时仿真、DLL 加载路径、链路判定规则和会话监视（后者需要虚拟声卡，没有时按跳过处理）、日志轮转、ZIP 写入、诊断包内容与体积上限、崩溃转储（子进程故意崩溃）。非 Windows 平台只构建 DSP/设置库与测试（CI 在 Linux 上用 ASan/UBSan/TSan 跑）。
 - **AI Python 测试**：在 `ai/` 目录运行 `python -m unittest discover -s tests -v`。真实 worker 测试需额外设置 `QS_TEST_PYTHON`、`QS_TEST_REAL_MODEL`、`QS_TEST_AI_DIR` 和 `QIANSHENG_AI_ROOT`；未配置时 CTest 按跳过处理。它还可以用 `QS_TEST_AUTO_BLOCK=1`（自动选块）、`QS_TEST_BLOCK_MS`（指定块）和 `QS_TEST_SECONDS`（时长）做实时压力。
 - **版本号只在 `CMakeLists.txt` 的 `project(... VERSION x.y.z)` 定义**，`version.h`、资源文件和清单都由模板生成。
 - **在 Linux / macOS 上交叉编译**：`pip install ziglang`，然后 `./build_zig.sh`，输出 `build/win/QianSheng.exe`（不含上述 MSVC 链接加固）。
@@ -169,6 +173,13 @@ third_party/  Dear ImGui、miniaudio、RNNoise(v0.1.1，已去掉 VLA 以支持 
 ---
 
 ## 六、更新记录
+
+**1.4.0**
+- 新增：运行日志（程序目录或 `%APPDATA%\QianSheng` 下的 `logs` 文件夹，单文件 1 MB、保留 3 份）：启动与退出、设备与音频协商参数、音频重启结果、欠载增量、设置保存失败、AI 状态变化、链路监听变化。
+- 新增：崩溃时在本机保存转储（`crashes` 文件夹，保留 3 份）和一行异常说明，下次启动提示并可打开日志文件夹。崩溃处理器里不拿锁、不分配内存，写成功后安静退出。
+- 新增：「设置 → 诊断」一键打包诊断信息（`diagnostics` 文件夹里的 zip）：日志、转储、设备与系统信息、链路与 AI 状态、脱敏后的设置；不含录音和模型，不联网、不上传。另有「打开日志文件夹」「清除日志和崩溃转储」。
+- 隐私：诊断包里的设置删去音效板文件路径、AI 根目录、已提示过的程序列表、用户预设和测得的音高；文本里的用户目录替换为 `%USERPROFILE%`。
+- 测试：日志轮转、ZIP 写入与自校验、诊断包内容与体积上限、崩溃转储（子进程故意崩溃）。
 
 **1.3.0**
 - 新增：链路条（顶栏下方）与“设备 → 链路自检”：麦克风 → 变声 → 虚拟声卡 → 正在听，哪一环有问题直接标黄并说明原因。
