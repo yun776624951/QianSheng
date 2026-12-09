@@ -5,7 +5,7 @@
 # On non-Windows hosts only the DSP/config libraries and the tests are built (CI, sanitizers).
 cmake_minimum_required(VERSION 3.16)
 # The ONLY place the version is defined; version.h, the .rc and the manifest are generated from it.
-project(QianSheng VERSION 1.3.0 LANGUAGES C CXX)
+project(QianSheng VERSION 1.4.0 LANGUAGES C CXX)
 
 option(QS_BUILD_TESTS "Build the automated tests (ctest)" ON)
 
@@ -45,11 +45,12 @@ target_include_directories(qs_dsp PUBLIC src)
 target_link_libraries(qs_dsp PUBLIC rnnoise)
 
 # Settings/presets + small OS helpers (platform.cpp has portable stubs off Windows).
-add_library(qs_appcore STATIC src/app/config.cpp src/app/platform.cpp src/app/link_monitor.cpp)
+add_library(qs_appcore STATIC src/app/config.cpp src/app/platform.cpp src/app/link_monitor.cpp
+  src/app/applog.cpp src/app/zipwriter.cpp src/app/diagbundle.cpp src/app/crashdump.cpp)
 target_include_directories(qs_appcore PUBLIC src ${QS_GEN_DIR})
 target_link_libraries(qs_appcore PUBLIC qs_dsp)
 if(WIN32)
-  target_link_libraries(qs_appcore PUBLIC shell32 comdlg32 advapi32 ole32 user32 uuid)
+  target_link_libraries(qs_appcore PUBLIC shell32 comdlg32 advapi32 ole32 user32 uuid dbghelp)
 endif()
 
 # AI voice: worker client (shared memory), child processes (Job Objects), model library, tools.
@@ -213,6 +214,10 @@ if(QS_BUILD_TESTS)
     if(WIN32)
       target_link_libraries(test_ai_real_worker PRIVATE winmm)
     endif()
+  endif()
+  if(TARGET test_crashdump)
+    # off Windows the test returns 77 itself (no minidumps there); CTest needs to be told that is a skip
+    set_tests_properties(test_crashdump PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   endif()
   if(TARGET test_link_monitor)
     # needs a virtual cable whose capture endpoint is active (VB-CABLE); skipped (77) without one
