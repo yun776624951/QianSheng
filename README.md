@@ -16,6 +16,22 @@
 
 > DSP 变声算法本身的延迟约 37 ms（含 AI 降噪），低延迟模式（关 AI 降噪）约 19 ms；整套处理只占一个 CPU 核心的 3% 左右。可选 RVC AI 声线使用独立的本地推理进程；默认请求 300 ms 音频块，启动时自动实测并选用更小的块。本机 RTX 4090 上自动选 80 ms，客户端报告延迟约 202 ms（不含声卡和聊天软件缓冲）。
 
+![千声主界面：声音页](docs/screenshots/01-voice.png)
+
+*Windows 11 实际运行截图（DSP 模式：麦克风 → 变声 → CABLE Input 虚拟声卡）。截图里“正在听”标黄，是因为当时没有聊天软件在采集虚拟声卡。*
+
+<details>
+<summary>其余 7 个页面</summary>
+
+| | |
+|---|---|
+| ![AI 声线](docs/screenshots/02-ai-voice.png) **AI 声线**（可选 RVC） | ![效果](docs/screenshots/03-effects.png) **效果** |
+| ![降噪](docs/screenshots/04-noise.png) **降噪** | ![音效板](docs/screenshots/05-soundboard.png) **音效板** |
+| ![设备](docs/screenshots/06-devices.png) **设备与链路** | ![热键](docs/screenshots/07-hotkeys.png) **热键** |
+| ![设置](docs/screenshots/08-settings.png) **设置与诊断** | |
+
+</details>
+
 ---
 
 ## 一、3 步开始用
