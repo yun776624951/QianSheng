@@ -1,8 +1,11 @@
-# Builds the standalone version folder "QianSheng-v<version>" next to the source tree:
-# QianSheng.exe, the Python side of the AI voice (ai\), licences, README and a SHA-256 file.
-# The folder is self-contained: copy it anywhere and run QianSheng.exe.
+# Builds the standalone version folder "QianSheng-v<version>": QianSheng.exe, the Python side
+# of the AI voice (ai\), licences, README and a SHA-256 file. The folder is self-contained: copy
+# it anywhere and run QianSheng.exe.
 #
-#   powershell -ExecutionPolicy Bypass -File tools\package_release.ps1 [-BuildDir build-msvc] [-OutDir ..] [-Force]
+#   powershell -ExecutionPolicy Bypass -File tools\package_release.ps1 [-BuildDir build-msvc] [-OutDir <dir>] [-Force]
+#
+# Default output: beside the checkout (…\QianSheng-v1.0.1\source -> …\QianSheng-v1.1.0), so every
+# version gets its own sibling folder. -OutDir overrides it.
 #
 # -Force replaces an existing folder of the same version. The exe must come from a Release build
 # whose file version matches CMakeLists.txt (the single source of the version number).
@@ -16,7 +19,10 @@ $ErrorActionPreference = "Stop"
 
 $source = Split-Path -Parent $PSScriptRoot
 if (-not $BuildDir) { $BuildDir = Join-Path $source "build-msvc" }
-if (-not $OutDir) { $OutDir = Split-Path -Parent $source }
+if (-not $OutDir) {
+    $holder = Split-Path -Parent $source   # the folder that contains the source tree
+    $OutDir = if ((Split-Path -Leaf $holder) -like "QianSheng-v*") { Split-Path -Parent $holder } else { $holder }
+}
 
 $cmake = Get-Content -LiteralPath (Join-Path $source "CMakeLists.txt") -Raw
 if ($cmake -notmatch 'project\(QianSheng\s+VERSION\s+(\d+\.\d+\.\d+)') { throw "cannot read the version from CMakeLists.txt" }
