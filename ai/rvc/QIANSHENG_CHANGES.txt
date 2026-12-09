@@ -1,0 +1,63 @@
+QianSheng vendored RVC changes
+================================
+
+Baseline: RVC-Project/Retrieval-based-Voice-Conversion-WebUI v2.3
+Upstream commit: 81eed5e8f68b6bed1789f682fe78cdd324495afc
+Local vendored baseline: 5339fc2
+License: MIT (see LICENSE)
+
+The files under ai/rvc/ are the inference/training subset needed by QianSheng.
+Only the following integration changes were made:
+
+- infer/audio.py
+  - Replaced ffmpeg-python and external ffmpeg/ffprobe commands with in-process
+    PyAV decoding, resampling, probing, and transcoding.
+  - Added torchaudio CUDA loading/resampling with CPU/PyAV fallbacks and preserved
+    channel-first stereo data when requested.
+
+- infer/hubert.py
+  - Read the HuBERT model directory from QS_AI_ASSETS.
+
+- infer/rtrvc.py
+  - Read the RMVPE checkpoint from QS_AI_ASSETS.
+  - Import praat-parselmouth only when the optional "pm" F0 method is selected.
+  - Pass padding_mask=None to HuBERT for contiguous realtime buffers (removes per-block CUDA sync).
+  - Clamp FAISS distance floor to 1e-8 to prevent division-by-zero NaNs on exact matches.
+  - Blend the retrieval index row by row in blend_index_features(): a neighbour id of -1 weighs 0
+    instead of discarding the whole block, a row without any usable neighbour keeps its own
+    features, and RVC.index_miss_rows counts those rows (the misleading "must use added_xxxx.index"
+    message is gone). Blocks whose neighbours are all valid keep the previous result bit for bit.
+  - Cache static p_len / sid device tensors and bound resample_kernel cache to 8 entries.
+
+- infer/rmvpe.py
+  - Vectorize to_local_average_cents() with NumPy indexing and guard weight_sum == 0.
+
+- train/preprocess.py
+  - Fix loop indentation so every sliced segment's trailing chunk is written via norm_write().
+
+- infer/vc/pipeline.py
+  - Import praat-parselmouth only when the optional "pm" F0 method is selected.
+  - Accept an already validated faiss index and its vectors through
+    preloaded_index, avoiding faiss.read_index() on non-ASCII Windows paths.
+
+- train/dataset/extract_f0.py
+  - Import praat-parselmouth only when the optional "pm" F0 method is selected.
+  - Read the RMVPE checkpoint from QS_AI_ASSETS.
+
+- train/process_ckpt.py
+  - Write extracted model weights below QS_AI_ASSETS/weights.
+
+- train/train.py
+  - Make TensorBoard optional.
+  - Emit QS_RVC_PROGRESS JSON lines during and at the end of each epoch.
+
+- train/train_index.py
+  - Read and write experiment data below QS_AI_WORK instead of ./logs.
+
+- train/utils.py
+  - Save experiment configuration below QS_AI_WORK instead of ./logs.
+
+- i18n/i18n.py
+  - Use identity translation because WebUI locale files are not vendored.
+
+No model architecture, training loss, or signal-processing algorithm was changed.

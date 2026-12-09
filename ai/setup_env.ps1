@@ -6,9 +6,10 @@
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File setup_env.ps1 [-Root <dir>]
 #        [-TorchIndex <url>] [-TorchVersion <ver>] [-HfBase <url>] [-SkipTorch]
 #
-# Use an ASCII-only -Root. Default: %LOCALAPPDATA%\QianSheng\ai
+# Use an ASCII-only -Root. Default: %LOCALAPPDATA%\QianSheng\ai (or C:\QianSheng-AI when the
+# Windows username contains non-ASCII characters).
 param(
-    [string]$Root = (Join-Path $env:LOCALAPPDATA 'QianSheng\ai'),
+    [string]$Root = '',
     [string]$TorchIndex = 'https://download.pytorch.org/whl/cu128',
     [string]$TorchVersion = '2.7.1',
     [string]$TorchTag = 'cu128',
@@ -26,8 +27,8 @@ function Emit([string]$stage, [string]$status, [string]$message = '', [hashtable
     Write-Output ('QS_SETUP ' + ($o | ConvertTo-Json -Compress -Depth 4))
 }
 
-function Fail([string]$stage, [string]$message) {
-    Emit $stage 'error' $message
+function Fail([string]$stage, [string]$message, [hashtable]$extra = @{}) {
+    Emit $stage 'error' $message $extra
     exit 1
 }
 
@@ -36,6 +37,19 @@ function Fail([string]$stage, [string]$message) {
 function Invoke-Native([string]$exe, [string[]]$arguments) {
     & $exe @arguments 2>&1 | ForEach-Object { Write-Host "$_" }
     return $LASTEXITCODE
+}
+
+# Torch (about 3 GB) and the weights (588 MB) must fit on the target drive: refuse before downloading.
+$MinFreeBytes = 10GB
+function Assert-FreeSpace([string]$stage, [string]$path) {
+    $drive = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($path))
+    $free = (New-Object IO.DriveInfo($drive)).AvailableFreeSpace
+    if ($free -lt $MinFreeBytes) {
+        Fail $stage ("Not enough free space on {0}: {1:N1} GB free, {2:N0} GB required." -f $drive, ($free / 1GB), ($MinFreeBytes / 1GB)) @{
+            code = 'disk_full'
+            free_gb = [math]::Round($free / 1GB, 1)
+        }
+    }
 }
 
 function Get-GitBlobSha1([string]$path) {
@@ -59,22 +73,34 @@ function Test-Hash($file, $entry) {
 function Find-Python {
     $candidates = @()
     if (Get-Command py -ErrorAction SilentlyContinue) {
-        foreach ($v in '3.11', '3.12', '3.10', '3.13') { $candidates += , @('py', "-$v") }
+        # Python 3.10-3.12 only: numpy<2 has no cp313 wheel on Windows.
+        foreach ($v in '3.11', '3.12', '3.10') { $candidates += , @('py', "-$v-64") }
+        foreach ($v in '3.11', '3.12', '3.10') { $candidates += , @('py', "-$v") }
     }
     if (Get-Command python -ErrorAction SilentlyContinue) { $candidates += , @('python') }
     foreach ($c in $candidates) {
         $exe = $c[0]
         $pyArgs = @()
         if ($c.Count -gt 1) { $pyArgs += $c[1] }
-        $out = & $exe @pyArgs -c "import sys; print('%d.%d %s' % (sys.version_info[0], sys.version_info[1], sys.executable))" 2>$null
+        $out = & $exe @pyArgs -c "import sys; print('%d.%d %d %s' % (sys.version_info[0], sys.version_info[1], 64 if sys.maxsize > 2**32 else 32, sys.executable))" 2>$null
         if ($LASTEXITCODE -ne 0 -or -not $out) { continue }
-        $parts = "$out".Trim().Split(' ', 2)
+        $parts = "$out".Trim().Split(' ', 3)
+        if ($parts.Count -lt 3) { continue }
         $ver = [version]$parts[0]
-        if ($ver.Major -eq 3 -and $ver.Minor -ge 10 -and $ver.Minor -le 13) { return $parts[1] }
+        $bits = [int]$parts[1]
+        if ($bits -eq 64 -and $ver.Major -eq 3 -and $ver.Minor -ge 10 -and $ver.Minor -le 12) { return $parts[2] }
     }
     return $null
 }
 
+if (-not $Root) {
+    $defaultLocal = Join-Path $env:LOCALAPPDATA 'QianSheng\ai'
+    if ($defaultLocal -match '[^\x20-\x7E]') {
+        $Root = 'C:\QianSheng-AI'
+    } else {
+        $Root = $defaultLocal
+    }
+}
 if ($Root -match '[^\x20-\x7E]') { Fail 'python' "The AI folder path must be ASCII-only: $Root" }
 New-Item -ItemType Directory -Force -Path $Root -ErrorAction Stop | Out-Null
 $envDir = Join-Path $Root 'env'
@@ -82,7 +108,7 @@ $py = Join-Path $envDir 'Scripts\python.exe'
 
 if (-not (Test-Path $py)) {
     $base = Find-Python
-    if (-not $base) { Fail 'python' 'Python 3.10-3.13 (64-bit) not found. Install it from python.org first.' }
+    if (-not $base) { Fail 'python' 'Python 3.10-3.12 (64-bit) not found. Install it from python.org first.' }
     Emit 'python' 'running' "Creating virtual environment with $base"
     $rc = Invoke-Native $base @('-m', 'venv', $envDir)
     if ($rc -ne 0 -or -not (Test-Path $py)) { Fail 'python' 'Could not create the virtual environment.' }
@@ -98,8 +124,9 @@ if (-not $SkipTorch) {
     if ($LASTEXITCODE -eq 0 -and "$probe" -like "$TorchVersion*1") {
         Emit 'torch' 'ok' "PyTorch $probe already installed"
     } else {
+        Assert-FreeSpace 'torch' $Root
         Emit 'torch' 'running' "Installing torch==$TorchVersion+$TorchTag from $TorchIndex (about 3 GB)"
-        $rc = Invoke-Native $py @('-m', 'pip', 'install', '--disable-pip-version-check', "torch==$TorchVersion+$TorchTag", "torchaudio==$TorchVersion+$TorchTag", '--index-url', $TorchIndex)
+        $rc = Invoke-Native $py @('-m', 'pip', 'install', '--no-cache-dir', '--disable-pip-version-check', "torch==$TorchVersion+$TorchTag", "torchaudio==$TorchVersion+$TorchTag", '--index-url', $TorchIndex)
         if ($rc -ne 0) { Fail 'torch' 'PyTorch installation failed.' }
         Emit 'torch' 'ok' 'PyTorch installed'
     }
@@ -107,7 +134,7 @@ if (-not $SkipTorch) {
 
 # ---------------------------------------------------------------- other packages
 Emit 'packages' 'running' 'Installing numpy, scipy, soundfile, librosa, faiss-cpu, transformers, av ...'
-$rc = Invoke-Native $py @('-m', 'pip', 'install', '--disable-pip-version-check', '-r', (Join-Path $PSScriptRoot 'requirements.txt'))
+$rc = Invoke-Native $py @('-m', 'pip', 'install', '--no-cache-dir', '--disable-pip-version-check', '-r', (Join-Path $PSScriptRoot 'requirements.txt'))
 if ($rc -ne 0) { Fail 'packages' 'Dependency installation failed.' }
 Emit 'packages' 'ok' ''
 
@@ -129,10 +156,13 @@ if ((Test-Path $legacyRmvpe) -and -not (Test-Path $newRmvpe)) {
     New-Item -ItemType Directory -Force -Path (Split-Path $newRmvpe) | Out-Null
     Move-Item -Force $legacyRmvpe $newRmvpe
 }
+$spaceChecked = $false
 foreach ($f in $files) {
     $dest = Join-Path $assets ($f.path -replace '/', '\')
     New-Item -ItemType Directory -Force -Path (Split-Path $dest) -ErrorAction Stop | Out-Null
     if (Test-Hash $dest $f) { Emit 'weights' 'ok' "$($f.path) already present"; continue }
+    # Only a run that really downloads is blocked by a full disk.
+    if (-not $spaceChecked) { Assert-FreeSpace 'weights' $Root; $spaceChecked = $true }
     $remote = $f.path
     if ($f.src) { $remote = $f.src }
     $url = "$HfBase/lj1995/VoiceConversionWebUI/resolve/main/$remote"
