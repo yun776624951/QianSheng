@@ -8,6 +8,8 @@
 #include "config.h"
 #include "diagnostics.h"
 #include "hotkeys.h"
+#include "link_status.h"
+#include "app/link_monitor.h"
 #include "version.h"  // generated from src/app/version.h.in
 
 struct ImFont;
@@ -112,6 +114,12 @@ private:
     void drawGuides();
     void drawCalibrationCard();
 
+    // link chain bar (chain_bar.cpp)
+    void chainTick(double now);
+    void drawChainBar();
+    void drawLinkCheck();
+    std::vector<LinkNodeStatus> linkNodes(const LinkSnapshot& snap) const;
+
     // AI voice (ai_page.cpp)
     void aiInit();
     void aiShutdown();
@@ -205,6 +213,10 @@ private:
     char aiRootBuf_[512] = {0};
     std::string aiNotice_;            // outcome of the last finished task
     bool aiNoticeError_ = false;
+
+    // link chain
+    LinkMonitor chain_;            // who is listening to the changed voice; polls on its own thread
+    std::string chainDevice_;      // playback device the monitor was last told about
 };
 
 }  // namespace qs

@@ -45,7 +45,10 @@ std::string fmt(const char* f, ...) {
 
 // ============================================================================ setup
 
-App::~App() { aiShutdown(); }
+App::~App() {
+    chain_.stop();  // idempotent: shutdown() may already have stopped it
+    aiShutdown();
+}
 
 void App::loadSettingsOnce() {
     if (settingsLoaded_) return;
@@ -76,12 +79,14 @@ bool App::init(void* hwnd, float dpiScale, bool fontHasCjk) {
     aiInit();
     hk.setBindings(s);
     hk.start(hwnd_, &audio);
+    chain_.start();  // who is listening to the changed voice
     wizard_ = !s.firstRunDone;
     return true;
 }
 
 bool App::shutdown(bool save) {
     if (save && !saveNow()) return false;
+    chain_.stop();
     hk.stop();
     aiShutdown();
     audio.stop();
@@ -393,6 +398,7 @@ void App::tick(double now) {
     now_ = now;
     if (dirtyAt_ > 0 && now_ > dirtyAt_) saveNow();
     aiTick();
+    chainTick(now);
     if (audio.consumeDeviceLost()) {
         deviceNotice_ = TR("音频设备断开或被占用，正在重新连接…", "An audio device disappeared; reconnecting...");
         restartAt_ = now_ + 1.0;
@@ -623,6 +629,7 @@ void App::frame() {
     drawTopBar();
     drawConfigNotice();
     drawBanners();
+    drawChainBar();
 
     const float statusH = ImGui::GetFrameHeightWithSpacing() + 8 * dpi_;
     const float leftW = 270.0f * dpi_;
@@ -1365,6 +1372,7 @@ void App::drawDeviceTab() {
         restartAudio();
         markDirty();
     }
+    drawLinkCheck();
     drawGuides();
 }
 

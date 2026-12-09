@@ -21,6 +21,11 @@ namespace qs {
 
 namespace {
 
+// Programs we already warned about (AppSettings::linkTipsShown): a fixed-size, clean list, so a
+// hand-edited or shared settings file cannot grow it without bound.
+constexpr size_t kMaxLinkTips = 32;
+constexpr size_t kMaxLinkTipLen = 64;
+
 const char* kEnvFields[] = {"inputGainDb", "highpassHz", "denoise", "denoiseMix", "gate", "gateThresholdDb",
                             "gateReleaseMs", "gateUseVad", "outputGainDb", "autoLevel"};
 
@@ -193,6 +198,18 @@ void setKnown(json& dst, const char* key, json value) {
     else mergeKnown(old.value(), std::move(value));
 }
 
+// At most kMaxLinkTips entries, each non-empty and at most kMaxLinkTipLen characters, no duplicates.
+void sanitizeLinkTips(std::vector<std::string>& tips) {
+    std::vector<std::string> out;
+    for (const std::string& s : tips) {
+        if (s.empty() || s.size() > kMaxLinkTipLen) continue;
+        if (std::find(out.begin(), out.end(), s) != out.end()) continue;
+        out.push_back(s);
+        if (out.size() >= kMaxLinkTips) break;
+    }
+    tips.swap(out);
+}
+
 // Fills `s` (already holding defaults) from a parsed settings object. Never throws.
 void applySettings(const json& j, AppSettings& s) {
     s.configVersion = configVersion(j);
@@ -227,6 +244,11 @@ void applySettings(const json& j, AppSettings& s) {
     if (const json* f = getArr(j, "favorites"))
         for (size_t i = 0; i < s.favorites.size() && i < f->size(); ++i)
             if ((*f)[i].is_string()) s.favorites[i] = (*f)[i].get<std::string>();
+    s.linkTipsShown.clear();
+    if (const json* t = getArr(j, "linkTipsShown"))
+        for (size_t i = 0; i < t->size() && i < kMaxLinkTips; ++i)
+            if ((*t)[i].is_string()) s.linkTipsShown.push_back((*t)[i].get<std::string>());
+    sanitizeLinkTips(s.linkTipsShown);
     if (const json* hk = getArr(j, "hotkeys"))
         for (size_t i = 0; i < s.hotkeys.size() && i < hk->size(); ++i) s.hotkeys[i] = hotkeyFromJson((*hk)[i]);
     if (const json* fk = getArr(j, "favoriteKeys"))
@@ -456,6 +478,9 @@ bool saveSettings(const AppSettings& s, const std::string& path) {
         setKnown(j, "firstRunDone", s.firstRunDone);
         setKnown(j, "closeToTray", s.closeToTray);
         setKnown(j, "trayHintShown", s.trayHintShown);
+        std::vector<std::string> linkTips = s.linkTipsShown;
+        sanitizeLinkTips(linkTips);
+        setKnown(j, "linkTipsShown", linkTips);
         setKnown(j, "diagAutoClean", s.diagAutoClean);
         setKnown(j, "windowW", s.windowW);
         setKnown(j, "windowH", s.windowH);

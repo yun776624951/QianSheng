@@ -79,6 +79,7 @@ struct AppSettings {
     bool firstRunDone = false;
     bool closeToTray = true;
     bool trayHintShown = false;
+    std::vector<std::string> linkTipsShown;  // programs we already showed the "receiving your changed voice" tip for
     bool diagAutoClean = true;  // delete diagnostics recordings older than 30 days
     int windowW = 0, windowH = 0;
     // AI voice
