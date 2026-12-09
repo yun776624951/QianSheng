@@ -139,8 +139,19 @@ LRESULT WINAPI wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             return 0;
         case WM_GETMINMAXINFO: {
             auto* mmi = (MINMAXINFO*)lParam;
-            mmi->ptMinTrackSize.x = 900;
-            mmi->ptMinTrackSize.y = 600;
+            const float scale = hwnd ? ImGui_ImplWin32_GetDpiScaleForHwnd(hwnd) : 1.0f;
+            mmi->ptMinTrackSize.x = (LONG)(900.0f * scale);
+            mmi->ptMinTrackSize.y = (LONG)(600.0f * scale);
+            return 0;
+        }
+        case WM_DPICHANGED: {
+            const float newDpi = (float)HIWORD(wParam) / 96.0f;
+            if (gApp) gApp->onDpiChanged(newDpi);
+            if (lParam) {
+                const RECT* r = reinterpret_cast<const RECT*>(lParam);
+                SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top,
+                             SWP_NOZORDER | SWP_NOACTIVATE);
+            }
             return 0;
         }
         case WM_SYSCOMMAND:
@@ -265,44 +276,79 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR cmdLine, int) {
     QueryPerformanceCounter(&t0);
     auto nowSec = [&]() { LARGE_INTEGER t; QueryPerformanceCounter(&t); return (double)(t.QuadPart - t0.QuadPart) / (double)freq.QuadPart; };
 
-    while (!gQuit) {
-        // Sleep until a message arrives or the next frame is due. Hidden/minimised: 10 Hz housekeeping only.
-        const bool minimized = IsIconic(hwnd) || !gVisible;
-        const bool focused = GetForegroundWindow() == hwnd;
-        DWORD waitMs = minimized ? 100 : (focused || app.wantsFastRedraw() ? 0 : 33);
-        if (waitMs) MsgWaitForMultipleObjects(0, nullptr, FALSE, waitMs, QS_ALLINPUT);
-        MSG msg;
-        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-            if (msg.message == WM_QUIT) gQuit = true;
+    bool exiting = false;
+    for (;;) {
+        while (!gQuit) {
+            // Sleep until a message arrives or the next frame is due. Hidden/minimised: 10 Hz housekeeping only.
+            const bool minimized = IsIconic(hwnd) || !gVisible;
+            const bool focused = GetForegroundWindow() == hwnd;
+            // Wake immediately on input; cap idle refresh at ~60 Hz (focused) / ~30 Hz (unfocused)
+            // instead of burning 144-240 FPS on high-refresh gaming monitors.
+            DWORD waitMs = minimized ? 100 : (app.wantsFastRedraw() ? 0 : (focused ? 16 : 33));
+            if (waitMs) MsgWaitForMultipleObjects(0, nullptr, FALSE, waitMs, QS_ALLINPUT);
+            MSG msg;
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                if (msg.message == WM_QUIT) gQuit = true;
+            }
+            if (gQuit) break;
+            app.tick(nowSec());
+            if (minimized) continue;
+            if (gOccluded && gSwap->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED) { Sleep(10); continue; }
+            gOccluded = false;
+            if (gResizeW && gResizeH) {
+                cleanupRtv();
+                gSwap->ResizeBuffers(0, gResizeW, gResizeH, DXGI_FORMAT_UNKNOWN, 0);
+                gResizeW = gResizeH = 0;
+                createRtv();
+            }
+            ImGui_ImplDX11_NewFrame();
+            ImGui_ImplWin32_NewFrame();
+            ImGui::NewFrame();
+            app.frame();
+            ImGui::Render();
+            const float clear[4] = {0.078f, 0.082f, 0.098f, 1.0f};
+            gContext->OMSetRenderTargets(1, &gRtv, nullptr);
+            gContext->ClearRenderTargetView(gRtv, clear);
+            ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+            const HRESULT hr = gSwap->Present(1, 0);
+            if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+                ImGui_ImplDX11_Shutdown();
+                cleanupDevice();
+                if (createDevice(hwnd)) {
+                    ImGui_ImplDX11_Init(gDevice, gContext);
+                } else {
+                    gQuit = true;
+                }
+                continue;
+            }
+            gOccluded = hr == DXGI_STATUS_OCCLUDED;
         }
-        if (gQuit) break;
-        app.tick(nowSec());
-        if (minimized) continue;
-        if (gOccluded && gSwap->Present(0, DXGI_PRESENT_TEST) == DXGI_STATUS_OCCLUDED) { Sleep(10); continue; }
-        gOccluded = false;
-        if (gResizeW && gResizeH) {
-            cleanupRtv();
-            gSwap->ResizeBuffers(0, gResizeW, gResizeH, DXGI_FORMAT_UNKNOWN, 0);
-            gResizeW = gResizeH = 0;
-            createRtv();
+        if (app.shutdown()) {
+            exiting = true;
+            break;
         }
-        ImGui_ImplDX11_NewFrame();
-        ImGui_ImplWin32_NewFrame();
-        ImGui::NewFrame();
-        app.frame();
-        ImGui::Render();
-        const float clear[4] = {0.078f, 0.082f, 0.098f, 1.0f};
-        gContext->OMSetRenderTargets(1, &gRtv, nullptr);
-        gContext->ClearRenderTargetView(gRtv, clear);
-        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        const HRESULT hr = gSwap->Present(1, 0);
-        gOccluded = hr == DXGI_STATUS_OCCLUDED;
+        gQuit = false;
+        showMainWindow(hwnd);
+        for (;;) {
+            const int choice = MessageBoxW(
+                hwnd,
+                qs::gZh ? L"设置保存失败，本次修改仍在内存中。\n请检查配置文件夹权限和磁盘空间。\n\n选择“重试”保留程序并重试；选择“取消”放弃未保存修改并退出。"
+                        : L"Settings could not be saved; changes are still in memory.\nCheck the settings folder permissions and disk space.\n\nChoose Retry to keep QianSheng open, or Cancel to exit without saving.",
+                qs::gZh ? L"无法保存设置" : L"Could not save settings",
+                MB_RETRYCANCEL | MB_ICONERROR);
+            if (choice == IDCANCEL) {
+                app.shutdown(false);
+                exiting = true;
+                break;
+            }
+            if (app.saveNow()) break;
+        }
+        if (exiting) break;
     }
 
     Shell_NotifyIconW(NIM_DELETE, &gNid);
-    app.shutdown();
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();

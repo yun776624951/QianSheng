@@ -26,6 +26,17 @@ public:
     size_t available() const { return (size_t)(w_.load(std::memory_order_acquire) - r_.load(std::memory_order_relaxed)); }
     float peek(size_t i) const { return buf_[(size_t)((r_.load(std::memory_order_relaxed) + i) & mask_)]; }
     void consume(size_t n) { r_.store(r_.load(std::memory_order_relaxed) + n, std::memory_order_release); }
+    // Copies and consumes up to n samples; returns how many were read.
+    size_t read(float* dst, size_t n) {
+        const uint64_t r = r_.load(std::memory_order_relaxed);
+        const size_t avail = (size_t)(w_.load(std::memory_order_acquire) - r);
+        const size_t m = n < avail ? n : avail;
+        for (size_t i = 0; i < m; ++i) dst[i] = buf_[(size_t)((r + i) & mask_)];
+        r_.store(r + m, std::memory_order_release);
+        return m;
+    }
+    // producer side: samples currently stored (the consumer may be removing some meanwhile)
+    size_t used() const { return (size_t)(w_.load(std::memory_order_relaxed) - r_.load(std::memory_order_acquire)); }
     // producer side; returns the number of samples dropped because the ring was full
     size_t write(const float* x, size_t n) {
         const uint64_t w = w_.load(std::memory_order_relaxed);

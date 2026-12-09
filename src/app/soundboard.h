@@ -42,6 +42,7 @@ private:
     std::array<std::atomic<float>, kSlots> vol_{};
     std::array<std::atomic<float>, kSlots> prog_{};
     std::array<std::atomic<bool>, kSlots> playingFlag_{};
+    std::array<std::atomic<float>, kSlots> clipDur_{};  // lock-free duration cache for UI (0 = empty)
     std::atomic<bool> stopAll_{false};
     std::atomic<float> master_{0.8f};
 
@@ -51,6 +52,7 @@ public:
         for (auto& c : cmd_) c.store(0);
         for (auto& p : prog_) p.store(0.0f);
         for (auto& p : playingFlag_) p.store(false);
+        for (auto& d : clipDur_) d.store(0.0f);
     }
 };
 

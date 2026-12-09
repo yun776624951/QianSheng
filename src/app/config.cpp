@@ -3,6 +3,15 @@
 #include <cmath>
 #include <cstring>
 #include <ctime>
+#include <cstdint>
+#include <limits>
+#include <mutex>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include "../../third_party/json.hpp"
 #include "platform.h"
 
@@ -70,6 +79,16 @@ float getFloat(const json& o, const char* key, float def, float lo, float hi) {
 int getInt(const json& o, const char* key, int def, int lo, int hi) {
     const double d = getNum(o, key, def);
     if (d < (double)lo || d > (double)hi) return def;
+    return (int)d;
+}
+
+int configVersion(const json& o) {
+    const json* v = member(o, "version");
+    if (!v || !v->is_number()) return 1;
+    const double d = v->get<double>();
+    if (!std::isfinite(d)) return 1;
+    if (d > (double)std::numeric_limits<int>::max()) return std::numeric_limits<int>::max();
+    if (d < 0.0) return 0;
     return (int)d;
 }
 
@@ -145,9 +164,38 @@ bool readJsonObject(const std::string& path, json& out) {
     }
 }
 
+void mergeKnown(json& dst, json values) {
+    if (dst.is_object() && values.is_object()) {
+        for (auto& item : values.items()) {
+            auto old = dst.find(item.key());
+            if (old == dst.end()) dst[item.key()] = std::move(item.value());
+            else mergeKnown(old.value(), std::move(item.value()));
+        }
+        return;
+    }
+    if (dst.is_array() && values.is_array()) {
+        json source = std::move(values);
+        json merged = std::move(dst);
+        for (size_t i = 0; i < source.size(); ++i) {
+            if (i < merged.size()) mergeKnown(merged[i], std::move(source[i]));
+            else merged.push_back(std::move(source[i]));
+        }
+        if (merged.size() > source.size()) merged.erase(merged.begin() + source.size(), merged.end());
+        dst = std::move(merged);
+        return;
+    }
+    dst = std::move(values);
+}
+
+void setKnown(json& dst, const char* key, json value) {
+    auto old = dst.find(key);
+    if (old == dst.end()) dst[key] = std::move(value);
+    else mergeKnown(old.value(), std::move(value));
+}
+
 // Fills `s` (already holding defaults) from a parsed settings object. Never throws.
 void applySettings(const json& j, AppSettings& s) {
-    s.configVersion = getInt(j, "version", 1, 0, 1000000);
+    s.configVersion = configVersion(j);
     const std::string lang = getStr(j, "language", s.language, 16);
     if (lang == "zh" || lang == "en") s.language = lang;
     if (const json* a = getObj(j, "audio")) {
@@ -200,6 +248,22 @@ void applySettings(const json& j, AppSettings& s) {
     s.diagAutoClean = getBool(j, "diagAutoClean", true);
     s.windowW = getInt(j, "windowW", 0, 0, 20000);
     s.windowH = getInt(j, "windowH", 0, 0, 20000);
+    if (const json* a = getObj(j, "ai")) {
+        AiSettings& ai = s.ai;
+        ai.enabled = getBool(*a, "enabled", ai.enabled);
+        ai.root = getStr(*a, "root", ai.root, 1024);
+        ai.model = getStr(*a, "model", ai.model, 256);
+        ai.pitchAuto = getBool(*a, "pitchAuto", ai.pitchAuto);
+        ai.pitch = getFloat(*a, "pitch", ai.pitch, -24.0f, 24.0f);
+        ai.formant = getFloat(*a, "formant", ai.formant, -12.0f, 12.0f);
+        ai.indexRate = getFloat(*a, "indexRate", ai.indexRate, 0.0f, 1.0f);
+        ai.rmsMix = getFloat(*a, "rmsMix", ai.rmsMix, 0.0f, 1.0f);
+        ai.blockMs = getInt(*a, "blockMs", ai.blockMs, 40, 500);
+        ai.crossfadeMs = getInt(*a, "crossfadeMs", ai.crossfadeMs, 10, 200);
+        ai.extraMs = getInt(*a, "extraMs", ai.extraMs, 0, 3000);
+        ai.f0Method = getInt(*a, "f0Method", ai.f0Method, 0, 2);
+        ai.sanitize();
+    }
 }
 
 std::string timestamp() {
@@ -231,6 +295,18 @@ void AppSettings::setDefaults() {
     }
 }
 
+void AiSettings::sanitize() {
+    auto clampF = [](float v, float lo, float hi, float def) { return std::isfinite(v) ? std::max(lo, std::min(hi, v)) : def; };
+    pitch = clampF(pitch, -24.0f, 24.0f, 0.0f);
+    formant = clampF(formant, -12.0f, 12.0f, 0.0f);
+    indexRate = clampF(indexRate, 0.0f, 1.0f, 0.3f);
+    rmsMix = clampF(rmsMix, 0.0f, 1.0f, 0.5f);
+    blockMs = std::max(40, std::min(500, blockMs / 10 * 10));
+    crossfadeMs = std::max(10, std::min(200, crossfadeMs));
+    extraMs = std::max(0, std::min(3000, extraMs));
+    if (f0Method < 0 || f0Method > 2) f0Method = 0;
+}
+
 std::string settingsPath() { return joinPath(configDirectory(), "QianSheng.json"); }
 
 std::string makeUniquePresetId(const std::vector<Preset>& userPresets, const std::string& base) {
@@ -248,10 +324,11 @@ std::string makeUniquePresetId(const std::vector<Preset>& userPresets, const std
     return base + "_" + timestamp();
 }
 
-bool loadSettings(AppSettings& s) {
+bool loadSettings(AppSettings& s) { return loadSettings(s, settingsPath()); }
+
+bool loadSettings(AppSettings& s, const std::string& path) {
     s.setDefaults();
     try {
-        const std::string path = settingsPath();
         if (!fileExists(path)) {
             s.loadStatus = ConfigLoadStatus::Missing;
             return false;
@@ -286,46 +363,106 @@ bool loadSettings(AppSettings& s) {
     }
 }
 
-bool saveSettings(const AppSettings& s) {
+namespace {
+
+class SettingsSaveLock {
+public:
+    explicit SettingsSaveLock(const std::string& path) {
+#ifdef _WIN32
+        std::uint64_t hash = 1469598103934665603ull;
+        for (unsigned char c : path) {
+            hash ^= c;
+            hash *= 1099511628211ull;
+        }
+        mutex_ = CreateMutexW(nullptr, FALSE, (L"Local\\QianShengConfig_" + std::to_wstring(hash)).c_str());
+        if (!mutex_) return;
+        const DWORD wait = WaitForSingleObject(mutex_, 5000);
+        if (wait != WAIT_OBJECT_0 && wait != WAIT_ABANDONED) {
+            CloseHandle(mutex_);
+            mutex_ = nullptr;
+            return;
+        }
+        acquired_ = true;
+#else
+        static std::mutex mutex;
+        lock_ = std::unique_lock<std::mutex>(mutex);
+        acquired_ = true;
+#endif
+    }
+
+    ~SettingsSaveLock() {
+#ifdef _WIN32
+        if (mutex_) {
+            if (acquired_) ReleaseMutex(mutex_);
+            CloseHandle(mutex_);
+        }
+#endif
+    }
+
+    bool acquired() const { return acquired_; }
+
+private:
+    bool acquired_ = false;
+#ifdef _WIN32
+    HANDLE mutex_ = nullptr;
+#else
+    std::unique_lock<std::mutex> lock_;
+#endif
+};
+
+}  // namespace
+
+bool saveSettings(const AppSettings& s) { return saveSettings(s, settingsPath()); }
+
+bool saveSettings(const AppSettings& s, const std::string& path) {
     try {
-        const std::string path = settingsPath();
-        // Start from the current file so keys written by other (newer) versions survive, and keep
-        // the last good file as a backup that loadSettings() can fall back to.
+        SettingsSaveLock saveLock(path);
+        if (!saveLock.acquired()) return false;
+        // Start from the current file so unknown fields written by other versions survive, and
+        // keep the last good file as a backup that loadSettings() can fall back to.
         json j = json::object();
-        json existing;
-        if (readJsonObject(path, existing)) {
+        if (fileExists(path)) {
+            json existing;
+            if (!readJsonObject(path, existing)) return false;
+            const int existingVersion = configVersion(existing);
+            if (existingVersion > kConfigVersion) return false;
             j = std::move(existing);
             copyFile(path, path + ".bak");
         }
-        j["version"] = kConfigVersion;
-        j["language"] = s.language;
-        j["audio"] = {{"input", s.inputDevice}, {"output", s.outputDevice}, {"monitor", s.monitorDevice},
-                      {"monitorOn", s.monitorOn}, {"monitorVolume", s.monitorVolume}, {"lowLatency", s.lowLatency}};
-        j["calibration"] = {{"f0", s.userF0}, {"f0Low", s.userF0Low}, {"f0High", s.userF0High}};
-        j["preset"] = s.presetId;
-        j["lastVoicePreset"] = s.lastVoicePreset;
-        j["params"] = paramsToJson(s.params);
+        setKnown(j, "version", kConfigVersion);
+        setKnown(j, "language", s.language);
+        setKnown(j, "audio", json{{"input", s.inputDevice}, {"output", s.outputDevice}, {"monitor", s.monitorDevice},
+                                  {"monitorOn", s.monitorOn}, {"monitorVolume", s.monitorVolume}, {"lowLatency", s.lowLatency}});
+        setKnown(j, "calibration", json{{"f0", s.userF0}, {"f0Low", s.userF0Low}, {"f0High", s.userF0High}});
+        setKnown(j, "preset", s.presetId);
+        setKnown(j, "lastVoicePreset", s.lastVoicePreset);
+        setKnown(j, "params", paramsToJson(s.params));
         json up = json::array();
         for (const auto& p : s.userPresets) up.push_back(presetJson(p));
-        j["userPresets"] = up;
-        j["favorites"] = s.favorites;
+        setKnown(j, "userPresets", std::move(up));
+        setKnown(j, "favorites", s.favorites);
         json hk = json::array();
         for (const auto& h : s.hotkeys) hk.push_back(hotkeyToJson(h));
-        j["hotkeys"] = hk;
+        setKnown(j, "hotkeys", std::move(hk));
         json fk = json::array();
         for (const auto& h : s.favoriteKeys) fk.push_back(hotkeyToJson(h));
-        j["favoriteKeys"] = fk;
-        j["pttEnabled"] = s.pttEnabled;
+        setKnown(j, "favoriteKeys", std::move(fk));
+        setKnown(j, "pttEnabled", s.pttEnabled);
         json snd = json::array();
         for (const auto& x : s.sounds) snd.push_back({{"path", x.path}, {"name", x.name}, {"volume", x.volume}, {"hotkey", hotkeyToJson(x.hotkey)}});
-        j["sounds"] = snd;
-        j["soundsVolume"] = s.soundsVolume;
-        j["firstRunDone"] = s.firstRunDone;
-        j["closeToTray"] = s.closeToTray;
-        j["trayHintShown"] = s.trayHintShown;
-        j["diagAutoClean"] = s.diagAutoClean;
-        j["windowW"] = s.windowW;
-        j["windowH"] = s.windowH;
+        setKnown(j, "sounds", std::move(snd));
+        setKnown(j, "soundsVolume", s.soundsVolume);
+        setKnown(j, "firstRunDone", s.firstRunDone);
+        setKnown(j, "closeToTray", s.closeToTray);
+        setKnown(j, "trayHintShown", s.trayHintShown);
+        setKnown(j, "diagAutoClean", s.diagAutoClean);
+        setKnown(j, "windowW", s.windowW);
+        setKnown(j, "windowH", s.windowH);
+        AiSettings ai = s.ai;
+        ai.sanitize();
+        setKnown(j, "ai", json{{"enabled", ai.enabled},     {"root", ai.root},         {"model", ai.model},         {"pitchAuto", ai.pitchAuto},
+                               {"pitch", ai.pitch},         {"formant", ai.formant},   {"indexRate", ai.indexRate}, {"rmsMix", ai.rmsMix},
+                               {"blockMs", ai.blockMs},     {"crossfadeMs", ai.crossfadeMs}, {"extraMs", ai.extraMs}, {"f0Method", ai.f0Method}});
         return writeFileAtomic(path, j.dump(2, ' ', false, json::error_handler_t::replace));
     } catch (const std::exception&) {
         return false;

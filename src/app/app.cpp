@@ -71,17 +71,33 @@ bool App::init(void* hwnd, float dpiScale, bool fontHasCjk) {
     audio.soundboard().setMasterVolume(s.soundsVolume);
     loadSounds();
     restartAudio();
+    aiInit();
     hk.setBindings(s);
     hk.start(hwnd_, &audio);
     wizard_ = !s.firstRunDone;
     return true;
 }
 
-void App::shutdown() {
+bool App::shutdown(bool save) {
+    if (save && !saveNow()) return false;
     hk.stop();
+    aiShutdown();
     audio.stop();
-    saveNow();
+    return true;
 }
+
+#ifdef QS_UI_PREVIEW
+void App::initPreview(float dpiScale, bool fontHasCjk) {
+    dpi_ = dpiScale;
+    cjk_ = fontHasCjk;
+    loadSettingsOnce();
+    if (!cjk_) s.language = "en";
+    gZh = s.language == "zh";
+    setupStyle();
+    aiInit();
+    wizard_ = false;
+}
+#endif
 
 void App::setupStyle() {
     ImGuiStyle& st = ImGui::GetStyle();
@@ -192,9 +208,17 @@ void App::pushParams() {
 
 void App::markDirty() { dirtyAt_ = now_ + 1.0; }
 
-void App::saveNow() {
-    saveSettings(s);
+bool App::saveNow() {
+    if (saveSettings(s)) {
+        saveError_.clear();
+        dirtyAt_ = -1.0;
+        return true;
+    }
     dirtyAt_ = -1.0;
+    saveError_ = fmt(TR("⚠ 设置保存失败：%s。本次修改仍在内存中，重启前请检查配置文件夹权限和磁盘空间，然后重试。",
+                         "⚠ Could not save settings: %s. Changes remain in memory; check folder permissions and disk space, then retry before restarting."),
+                     settingsPath().c_str());
+    return false;
 }
 
 void App::chooseDefaultDevices(bool force) {
@@ -356,9 +380,17 @@ void App::onResize(int w, int h) {
     }
 }
 
+void App::onDpiChanged(float newDpi) {
+    if (newDpi <= 0.25f || std::fabs(newDpi - dpi_) < 0.01f) return;
+    dpi_ = newDpi;
+    ImGui::GetStyle() = ImGuiStyle();
+    setupStyle();
+}
+
 void App::tick(double now) {
     now_ = now;
     if (dirtyAt_ > 0 && now_ > dirtyAt_) saveNow();
+    aiTick();
     if (audio.consumeDeviceLost()) {
         deviceNotice_ = TR("音频设备断开或被占用，正在重新连接…", "An audio device disappeared; reconnecting...");
         restartAt_ = now_ + 1.0;
@@ -450,16 +482,16 @@ bool App::checkRow(const char* id, const char* label, bool* v, const char* tip) 
     return c;
 }
 
-bool App::effectHeader(const char* id, const char* label, bool* on) {
+bool App::effectHeader(const char* id, const char* label, bool* on, bool* changedOut) {
     ImGui::PushID(id);
-    bool changed = ImGui::Checkbox("##on", on);
+    const bool changed = ImGui::Checkbox("##on", on);
+    if (changedOut && changed) *changedOut = true;
     ImGui::SameLine();
     if (!*on) ImGui::PushStyleColor(ImGuiCol_Text, kDim);
     const bool open = ImGui::TreeNodeEx(label, ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_NoTreePushOnOpen);
     if (!*on) ImGui::PopStyleColor();
     ImGui::PopID();
     if (open) ImGui::Indent(28.0f * dpi_);
-    (void)changed;
     return open;
 }
 
@@ -598,9 +630,9 @@ void App::frame() {
     ImGui::SameLine();
     ImGui::BeginChild("##right", ImVec2(0, -statusH), ImGuiChildFlags_None);
     if (ImGui::BeginTabBar("##tabs")) {
-        static const char* const kTabNames[7][2] = {{"声音", "Voice"},  {"效果", "Effects"}, {"降噪", "Noise"},     {"音效板", "Soundboard"},
-                                                    {"设备", "Devices"}, {"热键", "Hotkeys"}, {"设置", "Settings"}};
-        for (int i = 0; i < 7; ++i) {
+        static const char* const kTabNames[kTabCount][2] = {{"声音", "Voice"},    {"AI 声线", "AI voice"}, {"效果", "Effects"}, {"降噪", "Noise"},
+                                                            {"音效板", "Soundboard"}, {"设备", "Devices"},  {"热键", "Hotkeys"}, {"设置", "Settings"}};
+        for (int i = 0; i < kTabCount; ++i) {
             char label[64];
             std::snprintf(label, sizeof label, "%s###tab%d", TR(kTabNames[i][0], kTabNames[i][1]), i);
             const ImGuiTabItemFlags tf = requestTab_ == i ? ImGuiTabItemFlags_SetSelected : 0;
@@ -608,12 +640,13 @@ void App::frame() {
             tab_ = i;
             ImGui::BeginChild("##tabcontent", ImVec2(0, 0), ImGuiChildFlags_None);
             switch (i) {
-                case 0: drawVoiceTab(); break;
-                case 1: drawEffectsTab(); break;
-                case 2: drawNoiseTab(); break;
-                case 3: drawSoundTab(); break;
-                case 4: drawDeviceTab(); break;
-                case 5: drawHotkeyTab(); break;
+                case kTabVoice: drawVoiceTab(); break;
+                case kTabAi: drawAiTab(); break;
+                case kTabEffects: drawEffectsTab(); break;
+                case kTabNoise: drawNoiseTab(); break;
+                case kTabSound: drawSoundTab(); break;
+                case kTabDevices: drawDeviceTab(); break;
+                case kTabHotkeys: drawHotkeyTab(); break;
                 default: drawSettingsTab(); break;
             }
             ImGui::EndChild();
@@ -708,6 +741,13 @@ void App::drawBanners() {
         ImGui::TextWrapped("%s", text.c_str());
         ImGui::PopStyleColor();
     };
+    if (!saveError_.empty()) {
+        banner(kErr, saveError_);
+        ImGui::SameLine();
+        if (ImGui::SmallButton(TR("重试保存##save", "Retry save##save"))) saveNow();
+        ImGui::SameLine();
+        if (ImGui::SmallButton(TR("打开配置文件夹##save", "Open settings folder##save"))) openFolder(configDirectory());
+    }
     if (!audioError_.empty()) {
         banner(kErr, std::string("⚠ ") + audioError_);
         ImGui::SameLine();
@@ -754,7 +794,11 @@ void App::drawBanners() {
         }
     }
     if (m.running && m.silentSeconds > 3.0f) {
-        if (microphonePrivacyBlocked())
+        if (now_ - micPrivacyCheckedAt_ >= 5.0) {
+            micPrivacyCheckedAt_ = now_;
+            micPrivacyBlocked_ = microphonePrivacyBlocked();
+        }
+        if (micPrivacyBlocked_)
             banner(kWarn, TR("⚠ 麦克风被 Windows 隐私设置禁止：设置 → 隐私和安全性 → 麦克风 → 打开“允许桌面应用访问你的麦克风”。",
                              "⚠ Microphone blocked by Windows privacy settings: Settings > Privacy & security > Microphone > allow desktop apps."));
         else
@@ -781,13 +825,14 @@ void App::drawBanners() {
             }
         }
         ImGui::SameLine();
-        if (ImGui::SmallButton(TR("怎么安装？", "How to install?"))) requestTab_ = 4;
+        if (ImGui::SmallButton(TR("怎么安装？", "How to install?"))) requestTab_ = kTabDevices;
     } else if (m.running && !outputIsVirtualCable()) {
         banner(kWarn, TR("⚠ 当前输出不是虚拟声卡：别人听不到变声。请安装 VB-CABLE 并在「设备」页把输出设为 CABLE Input。",
                          "⚠ Output is not a virtual cable, so others cannot hear the changed voice. Install VB-CABLE and select CABLE Input on the Devices page."));
         ImGui::SameLine();
-        if (ImGui::SmallButton(TR("怎么做？", "How?"))) requestTab_ = 4;
+        if (ImGui::SmallButton(TR("怎么做？", "How?"))) requestTab_ = kTabDevices;
     }
+    drawAiBanner();
 }
 
 // ============================================================================ preset panel
@@ -946,6 +991,14 @@ void App::drawVoiceTab() {
         ImGui::TextWrapped("%s", presetDesc(*cur).c_str());
         ImGui::PopStyleColor();
     }
+    if (s.ai.enabled) {
+        card("##aion", 0, false);
+        ImGui::TextColored(kAccent, "%s", TR("AI 声线已开启", "The AI voice is on"));
+        ImGui::TextWrapped("%s", TR("现在用的是「AI 声线」页里选的声线：这里的预设、音高和音色设置暂不生效（增益、降噪、门限、压缩、输出音量仍然生效）。",
+                                    "The voice selected on the AI voice page is in use: the presets, pitch and timbre here are not applied (gain, noise reduction, gate, compressor and output volume still are)."));
+        if (ImGui::SmallButton(TR("去「AI 声线」页", "Open the AI voice page"))) requestTab_ = kTabAi;
+        endCard();
+    }
 
     if (p.pitchAdaptive || (cur && cur->needsCalibration) || s.userF0 <= 0) drawCalibrationCard();
 
@@ -954,8 +1007,10 @@ void App::drawVoiceTab() {
     ImGui::Spacing();
     ImGui::Text("%s", TR("实时音高", "Live pitch"));
     ImGui::SameLine();
-    if (m.voiced && m.inF0 > 0)
+    if (m.voiced && m.inF0 > 0 && m.outF0 > 0)
         ImGui::TextColored(kAccent2, "%.0f Hz (%s)  →  %.0f Hz (%s)", m.inF0, noteName(m.inF0).c_str(), m.outF0, noteName(m.outF0).c_str());
+    else if (m.voiced && m.inF0 > 0)
+        ImGui::TextColored(kAccent2, "%.0f Hz (%s)", m.inF0, noteName(m.inF0).c_str());
     else
         ImGui::TextDisabled("%s", TR("（对着麦克风说话）", "(speak into the microphone)"));
     pitchGraph(150 * dpi_);
@@ -1023,6 +1078,14 @@ void App::drawVoiceTab() {
 void App::drawEffectsTab() {
     VoiceParams& p = s.params;
     bool ch = false;
+    if (aiAttached_) {
+        card("##aieff", 0, true);
+        ImGui::TextColored(kWarn, "%s", TR("当前正在使用 AI 声线：音色均衡与下列 7 个效果器仅作用于 DSP 声线（当前已旁路）；底部的压缩器、自动音量和输出音量仍然生效。",
+                                           "AI voice is active: Tone EQ and the 7 effects below apply to DSP voices only (currently bypassed). Compressor, Auto level, and Output gain still apply."));
+        if (ImGui::SmallButton(TR("前往 AI 声线设置", "Open AI voice tab"))) requestTab(kTabAi);
+        endCard();
+        ImGui::Spacing();
+    }
     ImGui::SeparatorText(TR("音色均衡", "Tone EQ"));
     ch |= sliderRow("##eql", TR("低音", "Bass"), &p.eqLowDb, -12.0f, 12.0f, "%+.1f dB", 0.0f);
     ch |= sliderRow("##eqm", TR("中音", "Mid"), &p.eqMidDb, -12.0f, 12.0f, "%+.1f dB", 0.0f);
@@ -1030,40 +1093,40 @@ void App::drawEffectsTab() {
     ch |= sliderRow("##eqh", TR("高音", "Treble"), &p.eqHighDb, -12.0f, 12.0f, "%+.1f dB", 0.0f);
 
     ImGui::SeparatorText(TR("效果器", "Effects"));
-    if (effectHeader("dist", TR("失真", "Distortion"), &p.distOn)) {
+    if (effectHeader("dist", TR("失真", "Distortion"), &p.distOn, &ch)) {
         ch |= sliderRow("##dd", TR("驱动", "Drive"), &p.distDriveDb, 0.0f, 36.0f, "%.0f dB", 12.0f);
         ch |= sliderRow("##dm", TR("混合", "Mix"), &p.distMix, 0.0f, 1.0f, "%.2f", 0.5f);
         ImGui::Unindent(28.0f * dpi_);
     }
-    if (effectHeader("ring", TR("金属感（环形调制）", "Metallic (ring modulator)"), &p.ringOn)) {
+    if (effectHeader("ring", TR("金属感（环形调制）", "Metallic (ring modulator)"), &p.ringOn, &ch)) {
         ch |= sliderRow("##rh", TR("频率", "Frequency"), &p.ringHz, 10.0f, 1000.0f, "%.0f Hz", 60.0f, nullptr, true);
         ch |= sliderRow("##rm", TR("混合", "Mix"), &p.ringMix, 0.0f, 1.0f, "%.2f", 0.5f);
         ImGui::Unindent(28.0f * dpi_);
     }
-    if (effectHeader("crush", TR("低保真（8-bit）", "Lo-fi (bit crusher)"), &p.crushOn)) {
+    if (effectHeader("crush", TR("低保真（8-bit）", "Lo-fi (bit crusher)"), &p.crushOn, &ch)) {
         ch |= sliderRow("##cb", TR("位深", "Bits"), &p.crushBits, 2.0f, 16.0f, "%.0f bit", 8.0f);
         ch |= sliderRow("##cd", TR("降采样", "Downsample"), &p.crushDown, 1.0f, 32.0f, "%.0fx", 4.0f);
         ch |= sliderRow("##cm", TR("混合", "Mix"), &p.crushMix, 0.0f, 1.0f, "%.2f", 1.0f);
         ImGui::Unindent(28.0f * dpi_);
     }
-    if (effectHeader("band", TR("频段滤波（电话/收音机）", "Band filter (phone/radio)"), &p.bandOn)) {
+    if (effectHeader("band", TR("频段滤波（电话/收音机）", "Band filter (phone/radio)"), &p.bandOn, &ch)) {
         ch |= sliderRow("##bl", TR("低切", "Low cut"), &p.bandLowHz, 50.0f, 2000.0f, "%.0f Hz", 300.0f, nullptr, true);
         ch |= sliderRow("##bh", TR("高切", "High cut"), &p.bandHighHz, 500.0f, 16000.0f, "%.0f Hz", 3400.0f, nullptr, true);
         ImGui::Unindent(28.0f * dpi_);
     }
-    if (effectHeader("chorus", TR("合唱", "Chorus"), &p.chorusOn)) {
+    if (effectHeader("chorus", TR("合唱", "Chorus"), &p.chorusOn, &ch)) {
         ch |= sliderRow("##chr", TR("速度", "Rate"), &p.chorusRate, 0.1f, 5.0f, "%.2f Hz", 0.8f);
         ch |= sliderRow("##chd", TR("深度", "Depth"), &p.chorusDepthMs, 0.5f, 10.0f, "%.1f ms", 3.0f);
         ch |= sliderRow("##chm", TR("混合", "Mix"), &p.chorusMix, 0.0f, 1.0f, "%.2f", 0.5f);
         ImGui::Unindent(28.0f * dpi_);
     }
-    if (effectHeader("echo", TR("回声", "Echo"), &p.echoOn)) {
+    if (effectHeader("echo", TR("回声", "Echo"), &p.echoOn, &ch)) {
         ch |= sliderRow("##et", TR("间隔", "Time"), &p.echoMs, 20.0f, 1200.0f, "%.0f ms", 280.0f);
         ch |= sliderRow("##ef", TR("反馈", "Feedback"), &p.echoFeedback, 0.0f, 0.9f, "%.2f", 0.35f);
         ch |= sliderRow("##em", TR("音量", "Level"), &p.echoMix, 0.0f, 1.0f, "%.2f", 0.3f);
         ImGui::Unindent(28.0f * dpi_);
     }
-    if (effectHeader("reverb", TR("混响", "Reverb"), &p.reverbOn)) {
+    if (effectHeader("reverb", TR("混响", "Reverb"), &p.reverbOn, &ch)) {
         ch |= sliderRow("##rs", TR("空间大小", "Room size"), &p.reverbSize, 0.0f, 1.0f, "%.2f", 0.5f);
         ch |= sliderRow("##rd", TR("阻尼", "Damping"), &p.reverbDamp, 0.0f, 1.0f, "%.2f", 0.5f);
         ch |= sliderRow("##rmx", TR("音量", "Level"), &p.reverbMix, 0.0f, 1.0f, "%.2f", 0.25f);
@@ -1407,15 +1470,15 @@ void App::drawSettingsTab() {
 
     ImGui::SeparatorText(TR("关于", "About"));
     ImGui::Text("%s %s", TR("千声 QianSheng 实时变声器  版本", "QianSheng real-time voice changer  version"), kAppVersion);
-    ImGui::TextWrapped("%s", TR("• 完全离线：不联网、不需要账号、不收集任何数据。\n• 免费开源，没有广告和会员。\n• 变声算法：基音同步叠加（PSOLA）+ 独立共振峰控制，CPU 占用约 2–4%，无需显卡。\n• 不注入游戏进程，只是一个普通的 Windows 音频程序。",
-                                "• Fully offline: no network, no account, no data collection.\n• Free and open source: no ads, no subscription.\n• Algorithm: pitch-synchronous overlap-add (PSOLA) with independent formant control; ~2-4% CPU, no GPU needed.\n• Does not inject into games; it is a plain Windows audio program."));
+    ImGui::TextWrapped("%s", TR("• 本地运行：DSP 与 AI 推理不联网、不需要账号；安装 AI 环境时需下载依赖和权重。\n• 免费开源，没有广告和会员。\n• 内置 PSOLA + 独立共振峰控制，无需显卡；可选 RVC AI 声线推荐 NVIDIA 显卡。\n• 不注入游戏进程，只是一个普通的 Windows 音频程序。",
+                                "• Local processing: DSP and AI inference need no network or account; installing the AI environment downloads dependencies and weights.\n• Free and open source: no ads, no subscription.\n• Built-in PSOLA with independent formant control needs no GPU; optional RVC AI voices recommend NVIDIA GPUs.\n• Does not inject into games; it is a plain Windows audio program."));
     ImGui::TextColored(kWarn, "%s", TR("请合法使用：不要用于冒充他人、诈骗、骚扰等用途。", "Use responsibly: never to impersonate, defraud or harass anyone."));
     if (ImGui::CollapsingHeader(TR("开源组件与许可证", "Open-source components & licences"))) {
         ImGui::BulletText("Dear ImGui - MIT (c) Omar Cornut");
         ImGui::BulletText("miniaudio - MIT-0 / public domain (c) David Reid");
         ImGui::BulletText("RNNoise - BSD-3-Clause (c) Xiph.Org, Jean-Marc Valin");
         ImGui::BulletText("nlohmann/json - MIT (c) Niels Lohmann");
-        ImGui::TextDisabled("%s", TR("完整许可证文本见程序目录下的 LICENSES 文件夹。", "Full licence texts are in the LICENSES folder."));
+        ImGui::TextDisabled("%s", TR("完整许可证文本见源码 third_party/、ai/rvc/ 与发布包。", "Full licence texts are in third_party/, ai/rvc/ and the release package."));
     }
 }
 
@@ -1461,10 +1524,17 @@ void App::drawStatusBar() {
     const std::string aout = audio.activeOutput().empty() ? std::string(TR("默认输出", "default output")) : audio.activeOutput();
     ImGui::TextDisabled("%s → %s", ain.c_str(), aout.c_str());
     ImGui::SameLine();
+    if (aiAttached_) {
+        ImGui::TextColored(kAccent, "[AI: %s]", s.ai.model.empty() ? "?" : s.ai.model.c_str());
+    } else {
+        ImGui::TextDisabled("[DSP]");
+    }
+    ImGui::SameLine();
     ImGui::TextDisabled("|  %s %.0f ms  |  CPU %.1f%%", TR("延迟约", "latency ~"), m.latencyMs, m.cpu * 100.0f);
     if (m.voiced && m.inF0 > 0) {
         ImGui::SameLine();
-        ImGui::TextDisabled("|  %.0f → %.0f Hz", m.inF0, m.outF0);
+        if (aiAttached_) ImGui::TextDisabled("|  %.0f Hz", m.inF0);
+        else ImGui::TextDisabled("|  %.0f → %.0f Hz", m.inF0, m.outF0);
     }
 }
 

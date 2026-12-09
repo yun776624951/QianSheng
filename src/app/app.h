@@ -2,6 +2,8 @@
 #pragma once
 #include <string>
 #include <vector>
+#include "ai_bridge.h"
+#include "ai_runtime.h"
 #include "audio_engine.h"
 #include "config.h"
 #include "diagnostics.h"
@@ -20,31 +22,41 @@ constexpr const char* kAppVersion = QS_VERSION_STRING;
 // Tray menu / window commands
 enum TrayCmd : int { kTrayShow = 1, kTrayToggleVoice, kTrayToggleMute, kTrayExit };
 
+// Main tabs, in display order.
+enum Tab : int { kTabVoice = 0, kTabAi, kTabEffects, kTabNoise, kTabSound, kTabDevices, kTabHotkeys, kTabSettings, kTabCount };
+
 class App {
 public:
     // Reads QianSheng.json once (main_win needs size + language before the window exists).
     void loadSettingsOnce();
     bool init(void* hwnd, float dpiScale, bool fontHasCjk);
-    void shutdown();
+    bool shutdown(bool save = true);
     void frame();             // builds the ImGui UI for one frame
     void tick(double now);    // housekeeping; called even while hidden
     void onHotkey(int code);
     void onTrayCommand(int cmd);
     void onResize(int w, int h);
+    void onDpiChanged(float newDpi);
     bool closeToTray() const { return s.closeToTray; }
     bool voiceOn() const { return s.params.voiceOn; }
     bool muted() const { return audio.muted(); }
     void markTrayHintShown() { s.trayHintShown = true; markDirty(); }
     bool trayHintShown() const { return s.trayHintShown; }
-    void saveNow();
+    bool saveNow();
     bool wantsFastRedraw() const;
     void requestTab(int t) { requestTab_ = t; }
     void setWizard(bool on) { wizard_ = on; wizStep_ = 0; if (!on) s.firstRunDone = true; }
 #ifdef QS_UI_PREVIEW
+    // Screenshots: what init() does, minus audio devices and global hotkeys.
+    void initPreview(float dpiScale, bool fontHasCjk);
     void debugWizardStep(int st) { wizard_ = true; wizStep_ = st; }
     void debugCalibrate() { startCalibration(); }
     bool debugCalibrating() const { return calibPopup_ && !calibDone_; }
     void debugCloseCalibration() { calibPopup_ = false; }
+    void debugSaveFailure() {
+        saveError_ = TR("⚠ 设置保存失败：QianSheng.json。本次修改仍在内存中，重启前请检查配置文件夹权限和磁盘空间，然后重试。",
+                        "⚠ Could not save settings: QianSheng.json. Changes remain in memory; check folder permissions and disk space, then retry before restarting.");
+    }
     void debugDiagnostics() { audio.startDiagnostics(10.0f); diagShown_ = false; }
     bool debugDiagRunning() const { return audio.diagnosticsRunning(); }
     const DiagSummary& debugDiag() const { return diag_; }
@@ -99,11 +111,31 @@ private:
     void drawGuides();
     void drawCalibrationCard();
 
+    // AI voice (ai_page.cpp)
+    void aiInit();
+    void aiShutdown();
+    void aiTick();
+    void aiRefresh();                 // paths + voice library
+    void aiApply();                   // start/stop/restart the worker to match s.ai
+    void aiPushParams();
+    float aiPitch() const;            // semitones actually sent to the worker
+    const AiModelInfo* aiCurrentModel() const;
+    std::string aiBlockedReason() const;  // why the AI voice cannot run ("" = it can)
+    void aiStartTask(AiTask::Kind kind);
+    void aiOnTaskFinished();
+    void drawAiTab();
+    void drawAiBanner();
+    void drawAiLiveCard();
+    void drawAiLibraryCard();
+    void drawAiTrainCard();
+    void drawAiEnvCard();
+    void drawAiImportPopup();
+
     // widgets
     bool sliderRow(const char* id, const char* label, float* v, float lo, float hi, const char* fmt, float def,
                    const char* tip = nullptr, bool logScale = false);
     bool checkRow(const char* id, const char* label, bool* v, const char* tip = nullptr);
-    bool effectHeader(const char* id, const char* label, bool* on);
+    bool effectHeader(const char* id, const char* label, bool* on, bool* changedOut = nullptr);
     void meterBar(const char* id, float db, float width, float height, float markerDb = -999.0f);
     void pitchGraph(float height);
     bool hotkeyButton(const char* id, Hotkey* h);
@@ -120,6 +152,7 @@ private:
     double now_ = 0.0;
     double dirtyAt_ = -1.0;
     double restartAt_ = -1.0;
+    std::string saveError_;
     std::string audioError_;
     std::string toast_;
     double toastUntil_ = 0.0;
@@ -142,8 +175,35 @@ private:
     std::string deviceNotice_;
     bool calibNotice_ = false;       // old measurement was discarded: ask for a new one
     bool monWarnDismissed_ = false;  // "monitor is on loudspeakers" banner closed this session
+    double micPrivacyCheckedAt_ = -1e9;
+    bool micPrivacyBlocked_ = false;
     DiagSummary diag_;
     bool diagShown_ = false;
+
+    // AI voice
+    AiVoiceClient ai_;
+    AiTask aiTask_;                   // one background tool at a time (check, setup, training, import)
+    bool aiTaskHandled_ = true;
+    AiPaths aiPaths_;
+    AiDoctorReport aiDoctor_;
+    std::vector<AiModelInfo> aiModels_;
+    bool aiAttached_ = false;         // ai_ is the engine's voice (silence unless the worker is ready)
+    std::string aiRunningKey_;        // model + stream settings the worker was started with
+    float aiPushedPitch_ = 1e9f;
+    bool aiTabSeen_ = false;
+    std::string aiPendingDelete_;     // model folder waiting for delete confirmation
+    std::string aiTrainData_;
+    char aiTrainName_[128] = {0};
+    int aiTrainLevel_ = 0;            // 0 automatic, 1 quick, 2 standard, 3 fine
+    bool aiTrainConsent_ = false;
+    std::string aiTrainedName_;       // select this voice when the training ends
+    std::string aiImportPth_, aiImportIndex_;
+    char aiImportName_[128] = {0};
+    bool aiImportConsent_ = false;
+    const char* aiOpenPopup_ = nullptr;  // modal to open at the tab's ID level this frame
+    char aiRootBuf_[512] = {0};
+    std::string aiNotice_;            // outcome of the last finished task
+    bool aiNoticeError_ = false;
 };
 
 }  // namespace qs

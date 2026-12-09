@@ -31,6 +31,23 @@ struct SoundSlotCfg {
 
 constexpr int kConfigVersion = 2;
 
+// "AI 声线" (docs/ai-voice-design.md section 7). Stored under the "ai" key.
+struct AiSettings {
+    bool enabled = false;     // the AI voice replaces the PSOLA voice
+    std::string root;         // AI root folder, "" = automatic
+    std::string model;        // folder name under <root>\models
+    bool pitchAuto = true;    // shift = 12*log2(model median F0 / measured speaking pitch)
+    float pitch = 0.0f;       // manual shift, semitones (-24..24)
+    float formant = 0.0f;     // semitones (-12..12)
+    float indexRate = 0.3f;   // retrieval index strength (0..1)
+    float rmsMix = 0.5f;      // loudness envelope: 0 = follow the input, 1 = the model's own
+    int blockMs = 300;        // 40..500, multiple of 10 (latency vs. GPU load)
+    int crossfadeMs = 50;     // 10..200
+    int extraMs = 1000;       // 0..3000: context the model sees before each block
+    int f0Method = 0;         // 0 rmvpe
+    void sanitize();
+};
+
 // What loadSettings() found. Not persisted.
 enum class ConfigLoadStatus : int { Ok = 0, Missing, RestoredFromBackup, ResetCorrupt };
 
@@ -63,6 +80,8 @@ struct AppSettings {
     bool trayHintShown = false;
     bool diagAutoClean = true;  // delete diagnostics recordings older than 30 days
     int windowW = 0, windowH = 0;
+    // AI voice
+    AiSettings ai;
 
     // ---- load outcome (not persisted)
     ConfigLoadStatus loadStatus = ConfigLoadStatus::Missing;
@@ -75,8 +94,11 @@ std::string settingsPath();
 // Never throws. A file that cannot be parsed is moved aside (QianSheng.json.corrupt-<time>) and
 // QianSheng.json.bak is tried; s.loadStatus tells the caller what happened.
 bool loadSettings(AppSettings& s);   // false = defaults are in use
-// Keeps the previous file as QianSheng.json.bak and preserves top-level keys it does not know.
+bool loadSettings(AppSettings& s, const std::string& path);
+// Keeps the previous file as QianSheng.json.bak, preserves unknown object fields, and refuses to
+// overwrite a file written by a newer settings version.
 bool saveSettings(const AppSettings& s);
+bool saveSettings(const AppSettings& s, const std::string& path);
 
 // `base` if no built-in or user preset uses it, else base_2, base_3, ...
 std::string makeUniquePresetId(const std::vector<Preset>& userPresets, const std::string& base);

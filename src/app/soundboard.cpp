@@ -42,6 +42,7 @@ bool Soundboard::load(int slot, const std::string& utf8Path, std::string& error)
         const float g = std::min(0.8f / pk, 8.0f);
         for (float& v : clip->data) v *= g;
     }
+    const float dur = (float)clip->data.size() / 48000.0f;
     std::unique_ptr<Clip> old;
     {
         std::lock_guard<std::mutex> lk(mtx_);
@@ -50,6 +51,7 @@ bool Soundboard::load(int slot, const std::string& utf8Path, std::string& error)
         active_[(size_t)slot] = false;
         pos_[(size_t)slot] = 0;
     }
+    clipDur_[(size_t)slot].store(dur, std::memory_order_release);
     playingFlag_[(size_t)slot].store(false);
     prog_[(size_t)slot].store(0.0f);
     return true;  // `old` is freed here, outside the lock
@@ -63,19 +65,18 @@ void Soundboard::clear(int slot) {
         old = std::move(clips_[(size_t)slot]);
         active_[(size_t)slot] = false;
     }
+    clipDur_[(size_t)slot].store(0.0f, std::memory_order_release);
     playingFlag_[(size_t)slot].store(false);
 }
 
 bool Soundboard::hasClip(int slot) const {
     if (slot < 0 || slot >= kSlots) return false;
-    std::lock_guard<std::mutex> lk(mtx_);
-    return clips_[(size_t)slot] != nullptr;
+    return clipDur_[(size_t)slot].load(std::memory_order_acquire) > 0.0f;
 }
 
 float Soundboard::clipSeconds(int slot) const {
     if (slot < 0 || slot >= kSlots) return 0.0f;
-    std::lock_guard<std::mutex> lk(mtx_);
-    return clips_[(size_t)slot] ? (float)clips_[(size_t)slot]->data.size() / 48000.0f : 0.0f;
+    return clipDur_[(size_t)slot].load(std::memory_order_acquire);
 }
 
 void Soundboard::play(int slot) {

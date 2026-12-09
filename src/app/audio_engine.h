@@ -100,6 +100,10 @@ public:
     void setPttHeld(bool held);  // safe from any thread
     void setMonitorVolume(float v);
     Soundboard& soundboard();
+    // The AI voice (or nullptr for the built-in PSOLA voice); see VoiceEngine::setExternalVoice.
+    // Survives device restarts. Detaching does not wait for a running callback: the external
+    // voice must tolerate one more process() call (AiVoiceClient::stop handles that).
+    void setExternalVoice(ExternalVoice* v);
 
     // Voice measurement. start returns a generation; only that generation's result is ever
     // reported back (see calibration_channel.h).

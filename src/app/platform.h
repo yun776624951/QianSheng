@@ -23,6 +23,11 @@ std::vector<std::string> listSubdirectories(const std::string& dir);
 bool removeDirectoryTree(const std::string& dir);
 // Seconds since the last modification of a file or directory, < 0 if unknown.
 double ageSeconds(const std::string& path);
+// Names (not paths) of the regular files in `dir`; empty if it does not exist.
+std::vector<std::string> listFiles(const std::string& dir);
+long long fileSize(const std::string& path);  // -1 if missing
+bool removeFile(const std::string& path);
+std::string environmentVariable(const char* name);  // UTF-8, "" if unset
 
 void openUrl(const std::string& url);
 void openFolder(const std::string& utf8Path);
@@ -30,6 +35,10 @@ void openFolder(const std::string& utf8Path);
 bool pickAudioFile(void* ownerHwnd, std::string& utf8Path);
 // Native "open/save" dialog for preset files (.json).
 bool pickJsonFile(void* ownerHwnd, bool save, std::string& utf8Path);
+// Native folder picker (training data). Returns false if cancelled.
+bool pickFolder(void* ownerHwnd, std::string& utf8Path);
+// Native "open" dialog for RVC model files: .pth (index = false) or .index (index = true).
+bool pickModelFile(void* ownerHwnd, bool index, std::string& utf8Path);
 
 // Start with Windows (HKCU Run key). The app is started with --minimized.
 bool autostartEnabled();

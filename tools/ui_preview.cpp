@@ -82,7 +82,7 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(16));
         }
     };
-    const char* names[] = {"voice", "effects", "noise", "soundboard", "devices", "hotkeys", "settings"};
+    const char* names[] = {"voice", "ai", "effects", "noise", "soundboard", "devices", "hotkeys", "settings"};
     if (firstRun) {
         for (int st = 0; st < 5; ++st) {
             app.debugWizardStep(st);
@@ -101,7 +101,7 @@ int main(int argc, char** argv) {
         app.debugCloseCalibration();
     }
     render(150);  // ~2.5 s of speech for meters and the pitch graph
-    for (int t = 0; t < 7; ++t) {
+    for (int t = 0; t < qs::kTabCount; ++t) {
         app.requestTab(t);
         render(t == 0 ? 120 : 30);
         shot(out + "/" + names[t] + ".ppm", W, H);
@@ -119,7 +119,7 @@ int main(int argc, char** argv) {
         shot(out + "/voice_after_cal.ppm", W, H);
     }
     if (std::getenv("QS_DIAG")) {
-        app.requestTab(6);
+        app.requestTab(qs::kTabSettings);
         render(10);
         app.debugDiagnostics();
         render(60);
@@ -129,12 +129,17 @@ int main(int argc, char** argv) {
         shot(out + "/diag_done.ppm", W, H);
         std::printf("diag: %s\n", app.debugDiag().summary.c_str());
     }
-    app.shutdown();
+    int exitCode = 0;
+    if (!app.shutdown()) {
+        app.shutdown(false);
+        std::fprintf(stderr, "settings save failed; stopped preview resources without retrying\n");
+        exitCode = 2;
+    }
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();
     glfwDestroyWindow(win);
     glfwTerminate();
     std::printf("ok\n");
-    return 0;
+    return exitCode;
 }

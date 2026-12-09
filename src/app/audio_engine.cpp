@@ -151,8 +151,7 @@ void captureCallback(ma_device* dev, void*, const void* pInput, ma_uint32 frameC
     const float uf = d->userF0.load();
     if (uf != d->appliedUserF0) { d->engine.setUserF0(uf); d->appliedUserF0 = uf; }
     d->cal.beginBlock(d->engine);
-    // While measuring the voice the monitor stays silent: from speakers it would leak back
-    // into the microphone and bias the measurement.
+    // Silence both outputs while measuring so speaker playback cannot bias the microphone.
     const bool measuring = d->cal.audioMeasuring(d->engine);
 
     bool allZero = true;
@@ -173,7 +172,7 @@ void captureCallback(ma_device* dev, void*, const void* pInput, ma_uint32 frameC
             d->outBuf[(size_t)i] *= g;
         }
         d->outGateGain = g;
-        if (d->mainOk) d->ringMain.write(d->outBuf.data(), (size_t)n);
+        if (d->mainOk) d->ringMain.write(measuring ? d->zeros.data() : d->outBuf.data(), (size_t)n);
         if (d->monOk) d->ringMon.write(measuring ? d->zeros.data() : d->outBuf.data(), (size_t)n);
         if (d->diagActive.load(std::memory_order_acquire)) {
             const size_t room = d->diagCap - d->diagPos;
@@ -455,6 +454,9 @@ bool AudioEngine::start(const AudioConfig& cfg, std::string& error) {
         c.sampleRate = 48000;
         c.periodSizeInFrames = (ma_uint32)d.playPeriod;
         c.performanceProfile = ma_performance_profile_low_latency;
+        // Keep Windows IAudioClient3 low-latency shared mode active on 44.1 kHz hardware devices
+        // (AUTOCONVERTPCM forces WASAPI back to legacy higher-latency buffering).
+        c.wasapi.noAutoConvertSRC = MA_TRUE;
         c.dataCallback = playbackCallback;
         c.notificationCallback = onNotification;
         c.pUserData = &d;
@@ -490,6 +492,7 @@ bool AudioEngine::start(const AudioConfig& cfg, std::string& error) {
     cc.sampleRate = 48000;
     cc.periodSizeInFrames = (ma_uint32)d.capPeriod;
     cc.performanceProfile = ma_performance_profile_low_latency;
+    cc.wasapi.noAutoConvertSRC = MA_TRUE;
     cc.dataCallback = captureCallback;
     cc.notificationCallback = onNotification;
     cc.pUserData = &d;
@@ -526,6 +529,7 @@ void AudioEngine::setPttEnabled(bool e) { d_->pttEnabled.store(e); }
 void AudioEngine::setPttHeld(bool h) { d_->pttHeld.store(h); }
 void AudioEngine::setMonitorVolume(float v) { d_->monVol.store(v); }
 Soundboard& AudioEngine::soundboard() { return d_->sb; }
+void AudioEngine::setExternalVoice(ExternalVoice* v) { d_->engine.setExternalVoice(v); }
 
 uint32_t AudioEngine::startCalibration(float voicedSeconds) { return d_->cal.start(voicedSeconds); }
 void AudioEngine::cancelCalibration() { d_->cal.cancel(); }

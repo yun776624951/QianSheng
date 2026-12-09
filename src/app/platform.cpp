@@ -1,7 +1,10 @@
 #include "platform.h"
+#include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
+#include <thread>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -89,7 +92,7 @@ bool fileExists(const std::string& p) {
 }
 
 bool readFile(const std::string& p, std::string& out) {
-    HANDLE h = CreateFileW(utf8ToWide(p).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    HANDLE h = CreateFileW(utf8ToWide(p).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     LARGE_INTEGER sz;
     if (!GetFileSizeEx(h, &sz) || sz.QuadPart > (64 << 20)) { CloseHandle(h); return false; }
@@ -181,9 +184,55 @@ double ageSeconds(const std::string& path) {
     return n >= t ? (double)(n - t) / 1e7 : 0.0;
 }
 
-void openUrl(const std::string& url) { ShellExecuteW(nullptr, L"open", utf8ToWide(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
+std::vector<std::string> listFiles(const std::string& dir) {
+    std::vector<std::string> out;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((utf8ToWide(dir) + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+        out.push_back(wideToUtf8(fd.cFileName));
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return out;
+}
 
-void openFolder(const std::string& p) { ShellExecuteW(nullptr, L"open", utf8ToWide(p).c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
+long long fileSize(const std::string& path) {
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExW(utf8ToWide(path).c_str(), GetFileExInfoStandard, &a) || (a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return -1;
+    return ((long long)a.nFileSizeHigh << 32) | a.nFileSizeLow;
+}
+
+bool removeFile(const std::string& path) { return DeleteFileW(utf8ToWide(path).c_str()) != 0; }
+
+std::string environmentVariable(const char* name) {
+    const std::wstring n = utf8ToWide(name);
+    const DWORD len = GetEnvironmentVariableW(n.c_str(), nullptr, 0);
+    if (len == 0) return std::string();
+    std::wstring v((size_t)len, L'\0');
+    const DWORD got = GetEnvironmentVariableW(n.c_str(), &v[0], len);
+    v.resize(got < len ? got : 0);
+    return wideToUtf8(v);
+}
+
+static void shellOpenAsync(const std::string& target) {
+    static std::atomic_flag busy = ATOMIC_FLAG_INIT;
+    if (busy.test_and_set(std::memory_order_acquire)) return;
+    try {
+        std::thread([target] {
+            const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            ShellExecuteW(nullptr, L"open", utf8ToWide(target).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            if (SUCCEEDED(init)) CoUninitialize();
+            busy.clear(std::memory_order_release);
+        }).detach();
+    } catch (...) {
+        busy.clear(std::memory_order_release);
+    }
+}
+
+void openUrl(const std::string& url) { shellOpenAsync(url); }
+
+void openFolder(const std::string& p) { shellOpenAsync(p); }
 
 bool pickAudioFile(void* owner, std::string& out) {
     wchar_t file[MAX_PATH * 4] = {0};
@@ -212,6 +261,46 @@ bool pickJsonFile(void* owner, bool save, std::string& out) {
     ofn.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
     const BOOL ok = save ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn);
     if (!ok) return false;
+    out = wideToUtf8(file);
+    return true;
+}
+
+bool pickFolder(void* owner, std::string& out) {
+    const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    bool picked = false;
+    IFileOpenDialog* dlg = nullptr;
+    if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_IFileOpenDialog, (void**)&dlg))) {
+        DWORD opts = 0;
+        dlg->GetOptions(&opts);
+        dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+        if (SUCCEEDED(dlg->Show((HWND)owner))) {
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dlg->GetResult(&item))) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+                    out = wideToUtf8(path);
+                    picked = true;
+                    CoTaskMemFree(path);
+                }
+                item->Release();
+            }
+        }
+        dlg->Release();
+    }
+    if (SUCCEEDED(init)) CoUninitialize();
+    return picked;
+}
+
+bool pickModelFile(void* owner, bool index, std::string& out) {
+    wchar_t file[MAX_PATH * 4] = {0};
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = (HWND)owner;
+    ofn.lpstrFilter = index ? L"RVC index (*.index)\0*.index\0All files\0*.*\0" : L"RVC model (*.pth)\0*.pth\0All files\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = (DWORD)(sizeof(file) / sizeof(file[0]));
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameW(&ofn)) return false;
     out = wideToUtf8(file);
     return true;
 }
@@ -295,10 +384,22 @@ bool copyFile(const std::string& from, const std::string& to) {
 std::vector<std::string> listSubdirectories(const std::string&) { return {}; }
 bool removeDirectoryTree(const std::string&) { return false; }
 double ageSeconds(const std::string&) { return -1.0; }
+std::vector<std::string> listFiles(const std::string&) { return {}; }
+long long fileSize(const std::string& p) {
+    struct stat st;
+    return ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) ? (long long)st.st_size : -1;
+}
+bool removeFile(const std::string& p) { return std::remove(p.c_str()) == 0; }
+std::string environmentVariable(const char* name) {
+    const char* v = std::getenv(name);
+    return v ? std::string(v) : std::string();
+}
 void openUrl(const std::string&) {}
 void openFolder(const std::string&) {}
 bool pickAudioFile(void*, std::string&) { return false; }
 bool pickJsonFile(void*, bool, std::string&) { return false; }
+bool pickFolder(void*, std::string&) { return false; }
+bool pickModelFile(void*, bool, std::string&) { return false; }
 bool microphonePrivacyBlocked() { return false; }
 bool autostartEnabled() { return false; }
 void setAutostart(bool) {}
