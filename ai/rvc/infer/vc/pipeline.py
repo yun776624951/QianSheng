@@ -15,6 +15,9 @@ import torch.nn.functional as F
 from scipy import signal
 
 from infer.hubert import extract_hubert_features
+
+# QianSheng: the realtime path's -1 safe retrieval blend; rtrvc does not import this module.
+from infer.rtrvc import blend_index_features
 from tools.cuda_graph import cuda_graph_enabled, run_cuda_graph
 
 bh, ah = signal.butter(N=5, Wn=48, btype="high", fs=16000)
@@ -186,16 +189,11 @@ class Pipeline(object):
                 npy = npy.astype("float32")
 
             score, ix = index.search(npy, k=8)
-            weight = np.square(1.0 / np.maximum(score, 1e-8))
-            weight /= weight.sum(axis=1, keepdims=True)
-            npy = np.sum(index_vectors[ix] * np.expand_dims(weight, axis=2), axis=1)
-
-            if self.is_half:
-                npy = npy.astype("float16")
-            feats = (
-                torch.from_numpy(npy).unsqueeze(0).to(self.device) * index_rate
-                + (1 - index_rate) * feats
-            )
+            # QianSheng: same blend as the realtime path. A neighbour id of -1 weighs 0 and a row
+            # without any usable neighbour keeps its own features; the old formula divided 0/0 and
+            # turned the whole segment into NaN, which the int16 conversion wrote out as silence.
+            npy = blend_index_features(npy, score, ix, index_vectors, index_rate, self.is_half)
+            feats = torch.from_numpy(npy).unsqueeze(0).to(self.device)
 
         feats = F.interpolate(feats.permute(0, 2, 1), scale_factor=2).permute(0, 2, 1)
         if protect < 0.5 and pitch is not None and pitchf is not None:
@@ -403,6 +401,12 @@ class Pipeline(object):
         if tgt_sr != resample_sr >= 16000:
             audio_opt = librosa.resample(
                 audio_opt, orig_sr=tgt_sr, target_sr=resample_sr
+            )
+        # QianSheng: int16 conversion turns NaN/inf into silence without a trace; report it instead.
+        if not np.isfinite(audio_opt).all():
+            raise RuntimeError(
+                "the model produced non-finite audio (%d of %d samples)"
+                % (int(np.count_nonzero(~np.isfinite(audio_opt))), audio_opt.size)
             )
         audio_max = np.abs(audio_opt).max() / 0.99
         max_int16 = 32768

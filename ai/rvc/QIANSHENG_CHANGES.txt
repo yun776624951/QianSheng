@@ -39,6 +39,11 @@ Only the following integration changes were made:
   - Import praat-parselmouth only when the optional "pm" F0 method is selected.
   - Accept an already validated faiss index and its vectors through
     preloaded_index, avoiding faiss.read_index() on non-ASCII Windows paths.
+  - Blend the retrieval index through infer.rtrvc.blend_index_features(), the realtime path's
+    formula: a neighbour id of -1 weighs 0 and a row without any usable neighbour keeps its own
+    features. The previous formula divided 0/0 on such a row, so the whole segment became NaN
+    and the int16 conversion wrote it out as silence without an error.
+  - Reject non-finite audio before the int16 conversion instead of writing it out as silence.
 
 - train/dataset/extract_f0.py
   - Import praat-parselmouth only when the optional "pm" F0 method is selected.
