@@ -7,6 +7,7 @@
 #include "../../third_party/imgui/imgui.h"
 #include "applog.h"
 #include "crashdump.h"
+#include "device_health.h"
 #include "diagbundle.h"
 #include "platform.h"
 #ifdef _WIN32
@@ -104,6 +105,7 @@ App::~App() {
     logLine(LogLevel::Info, "app", "shutdown");
     chain_.stop();  // idempotent: shutdown() may already have stopped it
     aiShutdown();
+    previewShutdown();  // idempotent: joins the render thread before the buffers go away
 }
 
 void App::loadSettingsOnce() {
@@ -167,6 +169,7 @@ bool App::shutdown(bool save) {
     chain_.stop();
     hk.stop();
     aiShutdown();
+    previewShutdown();  // the render thread must be gone before the engine is stopped
     audio.stop();
     return true;
 }
@@ -258,6 +261,7 @@ void App::selectPreset(const std::string& id, bool withToast) {
     applyPresetKeepingEnvironment(s.params, p->params);
     s.params.denoise = denoiseBefore;
     pushParams();
+    previewParamsChanged();  // re-render the preview recording with the new voice
     if (withToast) toast(presetName(*p));
 }
 
@@ -288,6 +292,7 @@ void App::setVoiceOn(bool on) {
 
 void App::pushParams() {
     audio.setParams(s.params);
+    previewParamsChanged();  // the preview must sound like what the live engine now does
     markDirty();
 }
 
@@ -365,6 +370,7 @@ void App::restartAudio() {
     c.lowLatency = s.lowLatency;
     c.denoise = s.params.denoise;
     audio.setParams(s.params);
+    previewParamsChanged();  // low latency / denoise may have changed with the restart
     audio.setUserF0(s.userF0);
     audio.setPttEnabled(s.pttEnabled);
     std::string err;
@@ -425,6 +431,7 @@ void App::applyCalibration(const CalibrationResult& r) {
     s.userF0Low = r.p10;
     s.userF0High = r.p90;
     audio.setUserF0(s.userF0);
+    previewParamsChanged();  // the adaptive pitch follows the measured voice
     markDirty();
 }
 
@@ -491,6 +498,26 @@ void App::tick(double now) {
         audio.refreshDevices();
         if (s.monitorOn && audio.monitorFollowsDefault() && audio.defaultPlaybackIsVirtual()) restartAt_ = now_ + 0.3;
     }
+    // Device self-healing (v1.5.0): consumeDeviceLost() only fires when a stream stops by itself.
+    // A device that is gone from the list while its stream keeps "running" would stay silent
+    // forever, so the devices we actually opened are compared with the list every 2 seconds.
+    if (audio.running() && restartAt_ < 0 && now_ - deviceCheckedAt_ >= 2.0) {
+        deviceCheckedAt_ = now_;
+        audio.refreshDevices();
+        bool missing = !devicePresent(audio.activeInput(), audio.captureDevices());
+        if (audio.mainOutputOpen()) missing = missing || !devicePresent(audio.activeOutput(), audio.playbackDevices());
+        if (!audio.activeMonitor().empty()) missing = missing || !devicePresent(audio.activeMonitor(), audio.playbackDevices());
+        if (!missing) {
+            deviceMissing_ = 0;
+        } else if (++deviceMissing_ >= 2) {
+            // Two checks in a row: one miss can be a device that is still starting up.
+            deviceMissing_ = 0;
+            deviceNotice_ = TR("音频设备断开或被占用，正在重新连接…", "An audio device disappeared; reconnecting...");
+            restartAt_ = now_ + 1.0;
+            logf(LogLevel::Warn, "audio", "device health: an open device left the list (in='%s' out='%s' monitor='%s')",
+                 audio.activeInput().c_str(), audio.activeOutput().c_str(), audio.activeMonitor().c_str());
+        }
+    }
     {
         DiagCapture cap;
         if (audio.takeDiagnostics(cap)) {
@@ -514,6 +541,21 @@ void App::tick(double now) {
         chooseDefaultDevices(false);
         restartAudio();
     }
+    // The restart above can fail (the device is still gone): try again after 1 s, 3 s and 8 s,
+    // then give up instead of hammering the device layer. A run of 30 s proves it is over.
+    if (audio.running()) {
+        if (runningSince_ < 0) runningSince_ = now_;
+        else if (now_ - runningSince_ >= 30.0) restartAttempts_ = 0;
+    } else {
+        runningSince_ = -1.0;
+        // A restart that is already scheduled (device lost) keeps its slot; only a failed one retries.
+        if (restartAt_ < 0 && restartAttempts_ < kMaxRestartAttempts) {
+            const double delay = restartBackoff(restartAttempts_++);
+            restartAt_ = now_ + delay;
+            logf(LogLevel::Warn, "audio", "not running: restart attempt %d of %d in %.0f s", restartAttempts_, kMaxRestartAttempts, delay);
+        }
+    }
+    previewTick(now_);
     if (calibPopup_ && !calibDone_ && !audio.calibrationPending(calibGen_)) {
         // only ever the result of the request this popup made (failed/cancelled = invalid)
         lastCal_ = CalibrationResult{};
@@ -549,7 +591,9 @@ void App::tick(double now) {
     }
 }
 
-bool App::wantsFastRedraw() const { return capTarget_ != nullptr || calibPopup_ || now_ < toastUntil_ || audio.diagnosticsRunning(); }
+bool App::wantsFastRedraw() const {
+    return capTarget_ != nullptr || calibPopup_ || now_ < toastUntil_ || audio.diagnosticsRunning() || pvState_ != PvState::Idle;
+}
 
 // ============================================================================ widgets
 
@@ -804,6 +848,8 @@ void App::drawTopBar() {
     ImGui::SetItemTooltip("%s\n%s %s", TR("在耳机里听到变声后的自己（请戴耳机，外放会啸叫）", "Hear yourself in headphones (use headphones to avoid feedback)"),
                           TR("监听设备：", "Monitor device:"), monitorDeviceShown().c_str());
 
+    drawPreviewButton();  // Preview / Stop, next to the monitor switch
+
     if (s.pttEnabled) {
         ImGui::SameLine();
         ImGui::TextColored(m.outputOpen ? kOk : kDim, "%s", m.outputOpen ? TR("● 说话中", "● talking") : TR("按键说话", "push-to-talk"));
@@ -822,6 +868,7 @@ void App::drawTopBar() {
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 5 * dpi_);
     meterBar("##mtout", meterOut_, mw, mh);
     ImGui::EndGroup();
+    drawPreviewStatus();  // only while a preview is recording / rendering / playing
     ImGui::Separator();
 }
 
@@ -1695,6 +1742,8 @@ void App::drawDiagnosticsSection() {
         const auto removed = dir.empty() ? 0 : cleanLogs(dir.c_str(), true);
         toast(fmt(TR("已删除 %lld 个日志和崩溃转储文件", "Deleted %lld log and crash dump files"), (long long)removed));
     }
+    ImGui::TextWrapped("%s", TR("试听录音只在内存里，不写文件；试听使用内置 DSP 变声，AI 声线不参与。",
+                                "Preview recordings stay in memory and are never written to disk; previews use the built-in DSP voice, the AI voice is not included."));
     ImGui::PushStyleColor(ImGuiCol_Text, kDim);
     ImGui::TextWrapped("%s", TR("日志、崩溃转储和诊断包只保存在本机，不联网、不上传；诊断包不含录音和模型。",
                                 "Logs, crash dumps and the diagnostics bundle stay on this PC: no network, no upload. The bundle contains no recordings and no models."));

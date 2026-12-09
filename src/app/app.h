@@ -1,6 +1,12 @@
 // Application state + Dear ImGui user interface.
 #pragma once
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 #include "ai_bridge.h"
 #include "ai_runtime.h"
@@ -141,6 +147,20 @@ private:
     void drawAiEnvCard();
     void drawAiImportPopup();
 
+    // One-click A/B preview (preview_ui.cpp): record the last 5 s of microphone input, render it
+    // with the built-in DSP voice on a worker thread, play original -> processed on the monitor.
+    enum class PvState : int { Idle = 0, Recording, Rendering, Playing };
+    void previewTick(double now);
+    void previewStartRecording();   // Idle/Playing -> Recording (needs running audio)
+    void previewStop();             // stop playback, keep the recording
+    void previewParamsChanged();    // a preset/parameter change: re-render what we recorded
+    void previewSubmitRender();     // hand the recording + current params to the render worker
+    void previewRenderLoop();       // worker thread
+    void previewShutdown();         // stop playback and join the worker (idempotent)
+    void previewRetire(const std::shared_ptr<const std::vector<float>>& buf);  // keep a replaced buffer alive for the mixer's fade
+    void drawPreviewButton();       // top bar: Preview / Stop
+    void drawPreviewStatus();       // top bar, second line: progress, level, A/B buttons, hints
+
     // widgets
     bool sliderRow(const char* id, const char* label, float* v, float lo, float hi, const char* fmt, float def,
                    const char* tip = nullptr, bool logScale = false);
@@ -222,6 +242,36 @@ private:
     int aiLogState_ = -1;              // ai_.status() state/errorCode/stalled at the last log line
     bool aiLogStalled_ = false;
     std::string aiLogError_;
+
+    // device self-healing (device_health.h): a device that vanished from the list while its
+    // stream keeps running must not stay silent, and a failed restart must not hammer the engine.
+    double deviceCheckedAt_ = -1e9;  // when the open devices were last compared with the device list
+    int deviceMissing_ = 0;          // consecutive checks that found an open device gone
+    int restartAttempts_ = 0;        // automatic restarts since the audio last ran for 30 s
+    double runningSince_ = -1.0;     // when the audio started running (continuous), -1 = not running
+
+    // one-click A/B preview (preview_ui.cpp)
+    PvState pvState_ = PvState::Idle;
+    double pvRecordStart_ = 0.0;     // when the current recording started
+    bool pvFinishNow_ = false;       // Stop pressed after the minimum length: take the tap now
+    bool pvHasRecording_ = false;    // a recording exists, so parameter changes can re-render it
+    std::shared_ptr<const std::vector<float>> pvOrig_, pvProcessed_;
+    // Buffers the mixer may still be fading out (10 ms): freed a moment after they were replaced.
+    std::vector<std::pair<double, std::shared_ptr<const std::vector<float>>>> pvRetired_;
+    int pvSource_ = 0;               // what is playing: 0 original, 1 processed
+    bool pvParamsDirty_ = false;     // params changed since the last render request
+    double pvParamsChangedAt_ = -1e9;
+    double pvRenderSeconds_ = 0.0;   // wall time of the last render (log only)
+    // render worker: one request slot, only the newest request is kept
+    std::thread pvThread_;
+    std::mutex pvMutex_;
+    std::condition_variable pvCv_;
+    bool pvQuit_ = false, pvRequest_ = false;
+    uint64_t pvReqGen_ = 0, pvDoneGen_ = 0;   // generation of the newest request / of the finished result
+    std::shared_ptr<const std::vector<float>> pvReqInput_, pvResult_;
+    VoiceParams pvReqParams_;
+    float pvReqF0_ = 0.0f;
+    bool pvReqLowLatency_ = false, pvReqDenoise_ = true;
 
     // link chain
     LinkMonitor chain_;            // who is listening to the changed voice; polls on its own thread
