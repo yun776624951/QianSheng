@@ -1,7 +1,8 @@
 // T1: with every stage at identity the engine must reproduce its input (delayed by exactly the
 // latency it reports). Normalized overlap-add baselines on these 8 s synthetic voices
 // (2026-11): male 111.4 dB, female 111.5 dB, male in low-latency mode 111.1 dB. The
-// thresholds lock in the improvement over the former 58.7/78.3/19.9 dB implementation.
+// thresholds sit 11 dB under those measurements to keep compiler/FFT-plan differences
+// green, and lock in the improvement over the former 58.7/78.3/19.9 dB implementation.
 #include "support/check.h"
 #include "support/signals.h"
 
@@ -28,7 +29,7 @@ int main() {
     const double femaleSnr = snrDb(female.x, render(female.x, neutralParams(), 0.0f, 480, false, false).y, 48000);
     const double maleLowLat = snrDb(male.x, render(male.x, neutralParams(), 0.0f, 240, true, false).y, 48000);
     QS_INFO("identity SNR: male %.1f dB, female %.1f dB, male low-latency %.1f dB", maleSnr, femaleSnr, maleLowLat);
-    constexpr double kMaleBaseline = 70.0, kFemaleBaseline = 70.0, kLowLatBaseline = 70.0;
+    constexpr double kMaleBaseline = 100.0, kFemaleBaseline = 100.0, kLowLatBaseline = 100.0;
     QS_CHECK(maleSnr >= kMaleBaseline, "male identity SNR %.1f dB regressed (baseline %.1f)", maleSnr, kMaleBaseline);
     QS_CHECK(femaleSnr >= kFemaleBaseline, "female identity SNR %.1f dB regressed (baseline %.1f)", femaleSnr, kFemaleBaseline);
     QS_CHECK(maleLowLat >= kLowLatBaseline, "low-latency identity SNR %.1f dB regressed (baseline %.1f)", maleLowLat, kLowLatBaseline);
