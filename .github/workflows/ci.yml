@@ -16,6 +16,12 @@ jobs:
         id: python
         with:
           python-version: '3.11'
+      - name: Install AI test dependencies
+        # qs_ai.infer_file imports numpy at module scope, so the suite cannot even be collected
+        # without it. The rest of requirements.txt (torch, faiss, librosa ...) is only needed by
+        # the tests that skip themselves when it is missing.
+        working-directory: ai
+        run: python -m pip install --disable-pip-version-check "numpy>=1.26.4,<2"
       - name: Test AI helpers
         working-directory: ai
         run: python -m unittest discover -s tests -v

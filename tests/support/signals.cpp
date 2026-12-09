@@ -26,11 +26,59 @@ float envAt(const Vowel& v, float f, float scale) {
     return g;
 }
 
+// Normal deviates that are identical on every platform. std::normal_distribution is
+// implementation-defined: MSVC and libstdc++ consume the engine differently, so one seed used to
+// synthesise a different voice per standard library and the numeric baselines in the DSP tests
+// meant different things on Windows and Linux (the Linux sanitizer job failed on values that pass
+// on Windows). This reproduces MSVC's std::normal_distribution<float> on mt19937 - Knuth's
+// algorithm P with the second deviate cached, fed by generate_canonical<float, 24>, which on a
+// power-of-two range is the top 24 bits scaled by 2^-24 - so the baselines documented in the
+// tests stay valid on every platform. Only logf can differ by an ulp between standard libraries,
+// which moves the voice by ~1e-7; the sequence of engine draws is identical.
+class CanonicalNormal {
+public:
+    explicit CanonicalNormal(uint32_t seed) : rng_(seed) {}
+    float operator()() {
+        if (valid_) {
+            valid_ = false;
+            return xx2_;
+        }
+        float v1, v2, s;
+        for (;;) {  // reject bad values to avoid NaN/Inf below
+            v1 = 2.0f * canonical() - 1.0f;
+            v2 = 2.0f * canonical() - 1.0f;
+            s = v1 * v1 + v2 * v2;
+            if (s < 1.0f && v1 != 0.0f && v2 != 0.0f) break;
+        }
+        float logS;
+        if (s > 1e-4f) {
+            logS = std::log(s);
+        } else {  // very small s would overflow log(s) / s: rescale first
+            const float ln2 = 0.69314718055994530941723212145818f;
+            const float maxAbs = std::max(std::fabs(v1), std::fabs(v2));
+            const int expMax = std::ilogb(maxAbs);
+            v1 = std::scalbn(v1, -expMax);
+            v2 = std::scalbn(v2, -expMax);
+            s = v1 * v1 + v2 * v2;
+            logS = std::log(s) + (float)expMax * (ln2 * 2.0f);
+        }
+        const float f = std::sqrt(-2.0f * logS / s);
+        xx2_ = f * v2;  // the second deviate of this pair
+        valid_ = true;
+        return f * v1;
+    }
+
+private:
+    float canonical() { return (float)(rng_() >> 8) * (1.0f / 16777216.0f); }  // [0, 1)
+    std::mt19937 rng_;
+    bool valid_ = false;
+    float xx2_ = 0.0f;
+};
+
 }  // namespace
 
 Signal makeVoice(float base, double seconds, uint32_t seed, bool female) {
-    std::mt19937 rng(seed);
-    std::normal_distribution<float> nd(0.0f, 1.0f);
+    CanonicalNormal nd(seed);
     const float fscale = female ? 1.15f : 1.0f;
     const size_t N = (size_t)(seconds * kFs);
     Signal s;
@@ -48,7 +96,7 @@ Signal makeVoice(float base, double seconds, uint32_t seed, bool female) {
         ++si;
         const size_t len = std::min(N - pos, (size_t)(g.dur * kFs));
         if (g.type == 1) {
-            drift = std::clamp(drift * std::exp2(nd(rng) * 0.04f), 0.9f, 1.12f);
+            drift = std::clamp(drift * std::exp2(nd() * 0.04f), 0.9f, 1.12f);
             std::vector<float> amp(64, 0.0f);
             for (size_t i = 0; i < len; ++i) {
                 const double t = (double)i / (double)len;
@@ -68,7 +116,7 @@ Signal makeVoice(float base, double seconds, uint32_t seed, bool female) {
         } else if (g.type == 2) {
             qs::Biquad hp;
             hp.highpass(kFs, 4200.0, 0.7);
-            for (size_t i = 0; i < len; ++i) { s.f0[pos + i] = -1.0f; s.x[pos + i] = hp.process(nd(rng)); }  // -1 marks the fricative
+            for (size_t i = 0; i < len; ++i) { s.f0[pos + i] = -1.0f; s.x[pos + i] = hp.process(nd()); }  // -1 marks the fricative
         }
         pos += len;
     }
@@ -83,7 +131,7 @@ Signal makeVoice(float base, double seconds, uint32_t seed, bool female) {
     for (size_t i = 0; i < N; ++i) {
         if (s.f0[i] < 0.0f) { s.x[i] *= fg; s.f0[i] = 0.0f; }
         else s.x[i] *= 0.35f / pk;
-        s.x[i] += 0.0005f * nd(rng);
+        s.x[i] += 0.0005f * nd();
     }
     return s;
 }

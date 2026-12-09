@@ -840,7 +840,10 @@ class AuditRegressionTests(unittest.TestCase):
             mod = None
             try:
                 with mock.patch.object(sys, "argv", fake_argv):
-                    mod = importlib.import_module("train.preprocess")
+                    try:
+                        mod = importlib.import_module("train.preprocess")
+                    except ImportError as exc:
+                        self.skipTest(f"RVC training dependencies unavailable: {exc}")
                 PreProcess = mod.PreProcess
                 pp = PreProcess.__new__(PreProcess)
                 pp.sr = 48000
@@ -884,7 +887,10 @@ class AuditRegressionTests(unittest.TestCase):
         rvc_dir = str(Path(__file__).resolve().parents[1] / "rvc")
         if rvc_dir not in sys.path:
             sys.path.insert(0, rvc_dir)
-        from infer.rmvpe import RMVPE
+        try:
+            from infer.rmvpe import RMVPE
+        except ImportError as exc:
+            self.skipTest(f"RVC inference dependencies unavailable: {exc}")
 
         rmvpe = RMVPE.__new__(RMVPE)
         cents_mapping = 20 * np.arange(360) + 1997.3794084376191

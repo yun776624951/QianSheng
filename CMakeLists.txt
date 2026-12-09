@@ -206,6 +206,12 @@ if(QS_BUILD_TESTS)
     set_tests_properties(${name} PROPERTIES TIMEOUT 600)
   endforeach()
 
+  if(TARGET test_input_robustness)
+    # About 110 s in a Release build and several times that under ASan/UBSan, where the 600 s
+    # default cut it off (CI: linux-sanitizers).
+    set_tests_properties(test_input_robustness PROPERTIES TIMEOUT 1800)
+  endif()
+
   if(WIN32 AND TARGET test_dll_search_order)
     target_link_libraries(test_dll_search_order PRIVATE winmm)
   endif()
