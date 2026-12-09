@@ -104,8 +104,13 @@ public:
         if (a >= peakHold_) { peakHold_ = a; holdLeft_ = look_; }
         else if (--holdLeft_ <= 0) {
             float m = 0.0f;
-            for (int k = 0; k < look_; ++k) m = std::max(m, std::fabs(ring_[pos_ - k]));
-            peakHold_ = m; holdLeft_ = look_;
+            int bestAge = 0;
+            for (int k = 0; k < look_; ++k) {
+                const float v = std::fabs(ring_[pos_ - k]);
+                if (v >= m) { m = v; bestAge = k; }
+            }
+            peakHold_ = m;
+            holdLeft_ = std::max(1, look_ - bestAge);
         }
         const float need = peakHold_ > ceil_ ? ceil_ / peakHold_ : 1.0f;
         // fast attack within the look-ahead window, slow release
@@ -296,6 +301,22 @@ private:
     std::array<Allpass, 4> aps_;
     float fb_ = 0.84f, d1_ = 0.2f, d2_ = 0.8f;
     Biquad pre_;
+};
+
+// ---------------------------------------------------------------- DC blocker (~15 Hz at 48 kHz)
+class DcBlocker {
+public:
+    void prepare(float fs) { r_ = std::exp(-kTwoPi * 15.0f / std::max(fs, 8000.0f)); reset(); }
+    void reset() { x1_ = y1_ = 0.0f; }
+    inline float process(float x) {
+        const float y = x - x1_ + r_ * y1_;
+        x1_ = x;
+        y1_ = y;
+        return y;
+    }
+
+private:
+    float r_ = 0.998f, x1_ = 0.0f, y1_ = 0.0f;
 };
 
 // ---------------------------------------------------------------- breath / aspiration noise

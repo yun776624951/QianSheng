@@ -28,6 +28,7 @@ public:
 private:
     DenoiseState* st_ = nullptr;
     std::vector<float> inFifo_, outFifo_;
+    size_t outHead_ = 0, outMask_ = 0;
     int inCount_ = 0, outCount_ = 0;
     int prefill_ = 0, latency_ = 0;
     float mix_ = 1.0f, vad_ = 0.0f;

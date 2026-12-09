@@ -43,40 +43,62 @@ void VoiceShifter::prepare(float fs, bool lowLatency, float fminHz, float fmaxHz
     vacc_.init(1 << 15);
     uacc_.init(1 << 15);
     wacc_.init(1 << 15);
+    vnorm_.init(1 << 15);
+    unorm_.init(1 << 15);
     hann_.resize(2 * kHannHalf + 2);
     for (int i = 0; i <= 2 * kHannHalf; ++i) {
         const double u = (double)i / kHannHalf - 1.0;
         hann_[(size_t)i] = (float)(0.5 + 0.5 * std::cos(kPiD * u));
     }
     hann_[2 * kHannHalf + 1] = 0.0f;
+    const int bits = 11;
+    for (int i = 0; i < kFft; ++i) {
+        int r = 0;
+        for (int b = 0; b < bits; ++b) r = (r << 1) | ((i >> b) & 1);
+        bitRev_[(size_t)i] = (uint16_t)r;
+    }
+    for (int i = 0; i < kFft / 2; ++i) {
+        const double a = -kTwoPi * (double)i / kFft;
+        twiddle_[(size_t)i] = {(float)std::cos(a), (float)std::sin(a)};
+    }
     reset();
 }
 
-void VoiceShifter::reset() {
+void VoiceShifter::resetSynthesisOnly() {
     in_.clear();
     vacc_.clear();
     uacc_.clear();
     wacc_.clear();
-    tracker_.reset();
+    vnorm_.clear();
+    unorm_.clear();
     inPos_ = 0;
     outPos_ = -latency_;
     mkHead_ = mkCount_ = 0;
     holdCount_ = kMaxHold;
-    fV_ = fU_ = clampv(p_.formant, 0.5f, 2.0f);
+    fV_ = 1.0f;
+    fU_ = clampv(p_.formant, 0.5f, 2.0f);
+    formantV_ = fU_;
     uPos_ = 0.0;
     vState_ = 0;
     synPos_ = 0.0;
     lastC_ = -1e18;
     lastRout_ = 0.0;
     scanFrom_ = -1e18;
-    wFilled_ = 0;
     lastMarkPos_ = 0;
     lastRatio_ = 1.0f;
     lastPull_ = 0.0f;
     pNextGuessed_ = false;
+    wasTrackOnly_ = false;
+    cepValid_ = false;
+    cepSmooth_.fill(0.0f);
     atCorr_ = 0.0f;
     vibPhase_ = 0.0f;
     lastInF0_ = lastOutF0_ = 0.0f;
+}
+
+void VoiceShifter::reset() {
+    tracker_.reset();
+    resetSynthesisOnly();
     stalls_ = voicedGrains_ = unvoicedGrains_ = 0;
 }
 
@@ -240,15 +262,172 @@ void VoiceShifter::updateHistogram(float f0) {
     }
 }
 
-void VoiceShifter::addGrainV(double inCenter, float lin, float rin, double outCenter, float f, float gain) {
-    const int64_t j0 = (int64_t)std::ceil(outCenter - (double)lin / f);
-    const int64_t j1 = (int64_t)std::floor(outCenter + (double)rin / f);
+void VoiceShifter::fft(std::array<Complex, kFft>& data, bool inverse) const {
+    for (int i = 0; i < kFft; ++i) {
+        const int j = bitRev_[(size_t)i];
+        if (j > i) std::swap(data[(size_t)i], data[(size_t)j]);
+    }
+    for (int len = 2; len <= kFft; len <<= 1) {
+        const int half = len >> 1, stride = kFft / len;
+        for (int i = 0; i < kFft; i += len) {
+            for (int j = 0; j < half; ++j) {
+                const Complex w = twiddle_[(size_t)(j * stride)];
+                const Complex wc = inverse ? Complex{w.re, -w.im} : w;
+                const Complex a = data[(size_t)(i + j)];
+                const Complex b = data[(size_t)(i + j + half)];
+                const Complex v{b.re * wc.re - b.im * wc.im, b.re * wc.im + b.im * wc.re};
+                data[(size_t)(i + j)] = {a.re + v.re, a.im + v.im};
+                data[(size_t)(i + j + half)] = {a.re - v.re, a.im - v.im};
+            }
+        }
+    }
+    if (inverse) {
+        const float scale = 1.0f / kFft;
+        for (Complex& v : data) { v.re *= scale; v.im *= scale; }
+    }
+}
+
+void VoiceShifter::applyFormantCorrection(float pitchRatio, float formantRatio, float f0out, bool resetCep) {
+    spectrum_ = fft_;
+    float maxMagSq = 0.0f;
+    for (int k = 0; k <= kFft / 2; ++k) {
+        const Complex v = fft_[(size_t)k];
+        maxMagSq = std::max(maxMagSq, v.re * v.re + v.im * v.im);
+    }
+    // Relative -50 dB spectral floor prevents deep stop-band cliffs above voice harmonics from
+    // inducing cepstral Gibbs ripple across the low-frequency pitch/F1 region.
+    const float floorSq = maxMagSq * 1e-5f + 1e-12f;
+    for (int k = 0; k < kFft; ++k) {
+        const Complex v = fft_[(size_t)k];
+        logMag_[(size_t)k] = 0.5f * std::log(v.re * v.re + v.im * v.im + floorSq);
+        fft_[(size_t)k] = {logMag_[(size_t)k], 0.0f};
+    }
+    fft(fft_, true);
+    // Keep smooth vocal-tract quefrencies (<= 64 bins = 1.33 ms @ 48 kHz, and safely below f0)
+    // and smooth the cepstrum across consecutive voiced grains so truncated-grain variance
+    // never causes grain-to-grain formant warble or waveform decorrelation.
+    const int maxKeep = std::min(kCepstralKeep, 64);
+    const int keep = clampv((int)(0.75f * fs_ / std::max(f0out, 60.0f)), 20, maxKeep);
+    const float cepAlpha = (resetCep || !cepValid_) ? 1.0f : 0.30f;
+    for (int k = 0; k <= maxKeep; ++k) {
+        cepSmooth_[(size_t)k] += cepAlpha * (fft_[(size_t)k].re - cepSmooth_[(size_t)k]);
+    }
+    cepValid_ = true;
+    fft_.fill({});
+    const int taperStart = (keep * 2) / 3;
+    fft_[0] = {cepSmooth_[0], 0.0f};
+    for (int k = 1; k <= keep; ++k) {
+        float w = 1.0f;
+        if (k > taperStart) {
+            const float u = (float)(k - taperStart) / (float)std::max(1, keep - taperStart + 1);
+            w = 0.5f * (1.0f + std::cos(kPi * u));
+        }
+        const float c = cepSmooth_[(size_t)k] * w;
+        fft_[(size_t)k] = {c, 0.0f};
+        fft_[(size_t)(kFft - k)] = {c, 0.0f};
+    }
+    fft(fft_, false);
+
+    constexpr int half = kFft / 2;
+    auto envelope = [&](float bin) {
+        const float b = clampv(bin, 0.0f, (float)half);
+        const int i = (int)b;
+        const int j = std::min(i + 1, half);
+        const float t = b - (float)i;
+        return fft_[(size_t)i].re * (1.0f - t) + fft_[(size_t)j].re * t;
+    };
+    const float sampleRatio = pitchRatio / formantRatio;
+    const float binHz = fs_ / (float)kFft;
+    const float f0Safe = std::max(f0out, 60.0f);
+    constexpr float kMaxGain = 3.9810717f;  // +12 dB (24 dB peak-to-valley formant contrast)
+    // Apply identical real gain to positive and conjugate-negative bins so the IFFT stays
+    // strictly real-valued (preserving Hermitian symmetry). Smoothly preserve the fundamental
+    // bin region (<= f0) so extreme downward pitch + upward formant shifts never hollow out F0.
+    for (int k = 0; k <= half; ++k) {
+        const float hz = (float)k * binHz;
+        const float blend = clampv((hz - f0Safe) / f0Safe, 0.0f, 1.0f);
+        const float logDiff = (envelope((float)k * sampleRatio) - envelope((float)k)) * blend;
+        const float correction = clampv(std::exp(logDiff), 1.0f / kMaxGain, kMaxGain);
+        Complex& pos = spectrum_[(size_t)k];
+        pos.re *= correction;
+        pos.im *= correction;
+        if (k > 0 && k < half) {
+            Complex& neg = spectrum_[(size_t)(kFft - k)];
+            neg.re *= correction;
+            neg.im *= correction;
+        }
+    }
+    fft_ = spectrum_;
+    fft(fft_, true);
+}
+
+void VoiceShifter::addGrainV(double inCenter, float lin, float rin, double outCenter, float pitchRatio, float formantRatio, float f0out, bool resetCep) {
+    const int64_t j0 = (int64_t)std::ceil(outCenter - (double)lin / pitchRatio);
+    const int64_t j1 = (int64_t)std::floor(outCenter + (double)rin / pitchRatio);
+    const int count = (int)(j1 - j0 + 1);
+    const bool correct = std::fabs(formantRatio / pitchRatio - 1.0f) > 0.01f && count > 0 && count <= kFft;
     const float invL = 1.0f / lin, invR = 1.0f / rin;
-    for (int64_t j = j0; j <= j1; ++j) {
-        const double u = ((double)j - outCenter) * f;
-        const float uw = u < 0.0 ? (float)u * invL : (float)u * invR;
+    int pad = 0;
+    if (correct) {
+        fft_.fill({});
+        // Filter a slightly wider softly-tapered neighborhood around the grain, then apply the
+        // exact synthesis Hann window `w` afterward so `vacc_ / vnorm_` never divides filter
+        // ringing by tiny edge weights `w -> 0`.
+        const int maxGuard = std::min(64, (kFft - count) / 2);
+        const int64_t g0 = j0 - maxGuard;
+        const int64_t g1 = j1 + maxGuard;
+        const int gCount = (int)(g1 - g0 + 1);
+        pad = (kFft - gCount) / 2;
+        const double maxIn = (double)(inPos_ - 3);
+        const double minIn = (double)(inPos_ - (int64_t)in_.size() + 4);
+        double energy = 0.0;
+        for (int64_t j = g0; j <= g1; ++j) {
+            const double u = ((double)j - outCenter) * pitchRatio;
+            const double pos = clampv(inCenter + u, minIn, maxIn);
+            float s = in_.readCubic(pos);
+            // Smooth cosine fade over the outer guard bands into the zero-padded FFT buffer.
+            if (maxGuard > 0) {
+                const int dL = (int)(j - g0);
+                const int dR = (int)(g1 - j);
+                const int d = std::min(dL, dR);
+                if (d < maxGuard) {
+                    const float t = 0.5f * (1.0f - std::cos(kPi * (float)(d + 1) / (float)(maxGuard + 1)));
+                    s *= t;
+                }
+            }
+            fft_[(size_t)(pad + (int)(j - g0))] = {s, 0.0f};
+            if (j >= j0 && j <= j1) {
+                const float uw = u < 0.0f ? (float)u * invL : (float)u * invR;
+                const float w = (uw <= -1.0f || uw >= 1.0f) ? 0.0f : hann(uw);
+                const float ws = w * s;
+                energy += (double)ws * ws;
+            }
+        }
+        fft(fft_, false);
+        applyFormantCorrection(pitchRatio, formantRatio, f0out, resetCep);
+        const int grainOff = pad + maxGuard;
+        double correctedEnergy = 0.0;
+        for (int k = 0; k < count; ++k) {
+            const int64_t j = j0 + k;
+            const double u = ((double)j - outCenter) * pitchRatio;
+            const float uw = u < 0.0f ? (float)u * invL : (float)u * invR;
+            const float w = (uw <= -1.0f || uw >= 1.0f) ? 0.0f : hann(uw);
+            const float ws = w * fft_[(size_t)(grainOff + k)].re;
+            correctedEnergy += (double)ws * ws;
+        }
+        const float scale = correctedEnergy > 1e-20 ? (float)std::sqrt(energy / correctedEnergy) : 0.0f;
+        for (int k = 0; k < count; ++k) fft_[(size_t)(grainOff + k)].re *= scale;
+        pad = grainOff;
+    }
+    const int64_t jStart = std::max(j0, outPos_);
+    for (int64_t j = jStart; j <= j1; ++j) {
+        const double u = ((double)j - outCenter) * pitchRatio;
+        const float uw = u < 0.0f ? (float)u * invL : (float)u * invR;
         if (uw <= -1.0f || uw >= 1.0f) continue;
-        vacc_[j] += gain * hann(uw) * in_.readCubic(inCenter + u);
+        const float w = hann(uw);
+        const float sample = w * (correct ? fft_[(size_t)(pad + (int)(j - j0))].re : in_.readCubic(inCenter + u));
+        vacc_[j] += sample;
+        vnorm_[j] += w;
     }
 }
 
@@ -256,12 +435,17 @@ void VoiceShifter::addGrainU(double inCenter, float hin, double outCenter, float
     const double hout = (double)hin / f;
     const int64_t j0 = (int64_t)std::ceil(outCenter - hout);
     const int64_t j1 = (int64_t)std::floor(outCenter + hout);
+    const int64_t jStart = std::max(j0, outPos_);
     const float invH = 1.0f / hin;
-    for (int64_t j = j0; j <= j1; ++j) {
+    for (int64_t j = jStart; j <= j1; ++j) {
         const double u = ((double)j - outCenter) * f;
         const float uw = (float)u * invH;
         if (uw <= -1.0f || uw >= 1.0f) continue;
-        uacc_[j] += gain * hann(uw) * in_.readCubic(inCenter + u);
+        const float w = hann(uw);
+        // unorm_ stays at 0.5*sum(w) ~= 1.0 (matching vnorm_ ~= 1.0) so `gain` is NOT cancelled
+        // by OLA normalization when incoherent jitter boosts consonant RMS.
+        uacc_[j] += gain * w * in_.readCubic(inCenter + u);
+        unorm_[j] += 0.5f * w;
     }
 }
 
@@ -287,7 +471,6 @@ void VoiceShifter::runUnvoicedStream(int64_t outEnd) {
 }
 
 void VoiceShifter::runVoicedStream(int64_t outEnd) {
-    const float fTarget = clampv(p_.formant, 0.5f, 2.0f);
     for (int guard = 0; guard < 4096; ++guard) {
         bool onset = false;
         int idx = -1;
@@ -329,7 +512,11 @@ void VoiceShifter::runVoicedStream(int64_t outEnd) {
                 if (synPos_ - loutEst >= (double)outEnd) return;
                 ++stalls_;
             }
-            const bool gap = !m.voiced || std::fabs((double)m.pos - synPos_) > 0.75 * m.period;
+            // Only treat a large distance from the newest voiced mark as a gap once analysis has
+            // actually moved past it (or it is far behind); brief low-latency analysis stalls
+            // inside a sustained vowel should reuse the latest voiced grain instead of dropping to noise.
+            const double maxDist = (idx + 1 < mkCount_) ? 0.75 * m.period : 1.35 * m.period;
+            const bool gap = !m.voiced || std::fabs((double)m.pos - synPos_) > maxDist;
             if (gap) {
                 // Voiced segment ended: fade the voicing weight out over the last grain's tail.
                 const int64_t start = std::max((int64_t)std::ceil(lastC_), outPos_);
@@ -348,9 +535,13 @@ void VoiceShifter::runVoicedStream(int64_t outEnd) {
         const Mark* prev = idx > 0 ? &markAt(idx - 1) : nullptr;
         const Mark* next = idx + 1 < mkCount_ ? &markAt(idx + 1) : nullptr;
         const float Ta = m.period;
-        const float pNext = (next && next->voiced) ? (float)(next->pos - m.pos) : Ta;
+        const float pNext = (next && next->voiced) ? (float)(next->pos - m.pos) :
+                            (!onset && prev && prev->voiced) ? (float)(m.pos - prev->pos) : Ta;
         const float pPrev = (!onset && prev && prev->voiced) ? (float)(m.pos - prev->pos) : Ta;
-        const float f = fV_;
+        const float f0in = fs_ / Ta;
+        const float f0out = mapF0(f0in, lastOutF0_ > 0.0f ? 1.0f / lastOutF0_ : 0.005f);
+        const float ratio = f0out / f0in;
+        const float f = ratio;
         float lin = onset ? std::min(Ta, (float)hmax_) : std::min(pPrev, (float)lmax_);
         lin = std::max(8.0f, std::min(lin, (float)loutMax_ * f));
         float rin = std::min(pNext, (float)hmax_);
@@ -358,17 +549,13 @@ void VoiceShifter::runVoicedStream(int64_t outEnd) {
         const double lout = (double)lin / f;
         if (!onset && synPos_ - lout >= (double)outEnd) return;
 
-        const float f0in = fs_ / Ta;
-        const float f0out = mapF0(f0in, lastOutF0_ > 0.0f ? 1.0f / lastOutF0_ : 0.005f);
-        const float ratio = f0out / f0in;
         float Ts = pNext / ratio;
         // Near identity, pull the synthesis instants back onto the analysis marks so that
         // "no change" really is transparent (no drift between the V and U streams).
         const float pull = clampv(1.0f - std::fabs(ratio - 1.0f) / 0.02f, 0.0f, 1.0f);
         Ts += pull * (float)((double)m.pos - synPos_);
         Ts = clampv(Ts, 16.0f, 4.0f * tMax_);
-        const float gain = clampv(std::sqrt(Ts * f / pNext), 0.5f, 1.5f);
-        addGrainV((double)m.pos, lin, rin, synPos_, f, gain);
+        addGrainV((double)m.pos, lin, rin, synPos_, f, formantV_, f0out, onset);
 
         if (onset) {
             const int64_t a = std::max((int64_t)std::ceil(synPos_ - lout), outPos_);
@@ -387,7 +574,8 @@ void VoiceShifter::runVoicedStream(int64_t outEnd) {
         lastC_ = synPos_;
         lastRout_ = (double)rin / f;
         synPos_ += Ts;
-        fV_ += (fTarget - fV_) * (1.0f - std::exp(-Ts / (0.03f * fs_)));
+        fV_ += (ratio - fV_) * (1.0f - std::exp(-Ts / (0.03f * fs_)));
+        formantV_ += (clampv(p_.formant, 0.5f, 2.0f) - formantV_) * (1.0f - std::exp(-Ts / (0.03f * fs_)));
         lastInF0_ = f0in;
         lastOutF0_ = f0out;
         updateHistogram(f0in);
@@ -395,7 +583,29 @@ void VoiceShifter::runVoicedStream(int64_t outEnd) {
     }
 }
 
+void VoiceShifter::processTrackOnly(const float* x, int n) {
+    tracker_.push(x, n);
+    inPos_ += n;
+    wasTrackOnly_ = true;
+    const PitchEstimate e = tracker_.at(inPos_ - 1, inPos_);
+    const bool voiced = e.voiced && e.period >= tMin_ * 0.9f && e.period <= tMax_ * 1.1f;
+    vState_ = voiced ? 1 : 0;
+    if (voiced) {
+        lastInF0_ = fs_ / clampv(e.period, tMin_, tMax_);
+        updateHistogram(lastInF0_);
+    } else {
+        lastInF0_ = 0.0f;
+    }
+    lastOutF0_ = 0.0f;
+}
+
 void VoiceShifter::process(const float* x, float* y, int n) {
+    // Coming back from track-only mode the synthesis buffers restart at inPos_ = 0, so the pitch
+    // tracker has to restart as well. Its estimates live on its own absolute timeline and at() only
+    // accepts estimates that ended before the requested position: with the tracker left on the old
+    // timeline every lookup fails, every mark is placed as unvoiced, and the output is the unshifted
+    // voice until the audio engine is restarted.
+    if (wasTrackOnly_) reset();
     for (int i = 0; i < n; ++i) in_[inPos_ + i] = x[i];
     tracker_.push(x, n);
     inPos_ += n;
@@ -407,8 +617,10 @@ void VoiceShifter::process(const float* x, float* y, int n) {
     for (int i = 0; i < n; ++i) {
         const int64_t j = outPos_ + i;
         float w = clampv(wacc_[j], 0.0f, 1.0f);
-        y[i] = vacc_[j] + (1.0f - w) * uacc_[j];
-        vacc_[j] = uacc_[j] = wacc_[j] = 0.0f;
+        const float vn = vnorm_[j], un = unorm_[j];
+        const float denom = vn * w + un * (1.0f - w);
+        y[i] = denom > 1e-6f ? (vacc_[j] * w + uacc_[j] * (1.0f - w)) / denom : 0.0f;
+        vacc_[j] = uacc_[j] = wacc_[j] = vnorm_[j] = unorm_[j] = 0.0f;
     }
     outPos_ += n;
     const double keep = std::min(synPos_, (double)outPos_) - 2.0 * tMax_;

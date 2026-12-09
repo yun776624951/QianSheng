@@ -59,11 +59,13 @@ void VoiceEngine::prepare(int blockSize, bool lowLatency, bool denoise) {
     lowLatency_ = lowLatency;
     denoiseActive_ = denoise;
     const float fs = kFs;
-    den_.prepare(std::min(blockSize_, kMaxChunk));
+    den_.prepare(blockSize_);
+    dc_.prepare(fs);
     gate_.prepare(fs);
     // Low-latency mode raises the pitch floor (shorter grains); 70 Hz still covers most voices.
     shifter_.prepare(fs, lowLatency, lowLatency ? 70.0f : 55.0f, 900.0f);
-    dryLine_.init(shifter_.latency() + 16);
+    // long enough to align the dry path with an external (AI) voice as well
+    dryLine_.init(std::max(shifter_.latency(), kMaxExternalLatency) + 16);
     breath_.prepare(fs);
     eq_.prepare(fs);
     dist_.prepare(fs);
@@ -89,6 +91,7 @@ void VoiceEngine::prepare(int blockSize, bool lowLatency, bool denoise) {
 void VoiceEngine::reset() {
     hp1_.reset();
     hp2_.reset();
+    dc_.reset();
     den_.reset();
     gate_.reset();
     shifter_.reset();
@@ -165,6 +168,12 @@ void VoiceEngine::setParams(const VoiceParams& in) {
     chorus_.set(p.chorusRate, p.chorusDepthMs);
     echo_.set(p.echoMs, p.echoFeedback);
     reverb_.set(p.reverbSize, p.reverbDamp);
+    if (wasChorusOn_ && !p.chorusOn) chorus_.reset();
+    if (wasEchoOn_ && !p.echoOn) echo_.reset();
+    if (wasReverbOn_ && !p.reverbOn) reverb_.reset();
+    wasChorusOn_ = p.chorusOn;
+    wasEchoOn_ = p.echoOn;
+    wasReverbOn_ = p.reverbOn;
     comp_.set(p.compThresholdDb, p.compRatio, 0.0f);
     applyShifterParams();
 }
@@ -172,6 +181,7 @@ void VoiceEngine::setParams(const VoiceParams& in) {
 void VoiceEngine::resetAfterNonFinite() {
     hp1_.reset();
     hp2_.reset();
+    dc_.reset();
     gate_.reset();
     shifter_.reset();
     dryLine_.clear();
@@ -193,25 +203,29 @@ void VoiceEngine::resetAfterNonFinite() {
 }
 
 int VoiceEngine::latencySamples() const {
-    return (denoiseActive_ ? den_.latency() : 0) + shifter_.latency() + limiter_.latency();
+    const ExternalVoice* ext = ext_.load(std::memory_order_acquire);
+    const int voice = ext ? clampv(ext->latencySamples(), 0, kMaxExternalLatency) : shifter_.latency();
+    return (denoiseActive_ ? den_.latency() : 0) + voice + limiter_.latency();
 }
 
 void VoiceEngine::startCalibration(float voicedSeconds) {
     calF0_.clear();
     calLvl_.clear();
-    calTarget_ = clampv((int)(voicedSeconds * 100.0f), 50, (int)calF0_.capacity());  // ~10 ms blocks
+    calVoicedSamples_ = 0;
+    calTargetSamples_ = clampv((int)(voicedSeconds * kFs), (int)(0.5f * kFs), (int)(60.0f * kFs));
     cal_ = CalibrationResult{};
     calActive_ = true;
 }
 
 float VoiceEngine::calibrationProgress() const {
     if (!calActive_) return cal_.valid ? 1.0f : 0.0f;
-    return clampv((float)calF0_.size() / (float)std::max(1, calTarget_), 0.0f, 0.999f);
+    return clampv((float)calVoicedSamples_ / (float)std::max(1, calTargetSamples_), 0.0f, 0.999f);
 }
 
 void VoiceEngine::process(const float* in, float* out, int n, const float* sfx) {
     DenormalGuard dg;
     int off = 0;
+    float maxInPeak = 0.0f, maxOutPeak = 0.0f;
     while (off < n) {
         const int len = std::min(kMaxChunk, n - off);
         const float* x = in + off;
@@ -219,10 +233,13 @@ void VoiceEngine::process(const float* in, float* out, int n, const float* sfx) 
         const float* s = sfx ? sfx + off : nullptr;
 
         float inPeak = 0.0f;
+        bool nonFiniteIn = false;
         double blockEnergy = 0.0;
         const bool hp = hpHz_ > 10.0f;
         for (int i = 0; i < len; ++i) {
-            float v = x[i] * inGain_.next();
+            float raw = x[i];
+            if (!std::isfinite(raw)) { raw = 0.0f; nonFiniteIn = true; }
+            float v = raw * inGain_.next();
             if (hp) v = hp2_.process(hp1_.process(v));
             buf_[(size_t)i] = v;
             inPeak = std::max(inPeak, std::fabs(v));
@@ -243,8 +260,16 @@ void VoiceEngine::process(const float* in, float* out, int n, const float* sfx) 
         }
         for (int i = 0; i < len; ++i) blockEnergy += (double)buf_[(size_t)i] * buf_[(size_t)i];
 
-        shifter_.process(buf_.data(), wet_.data(), len);
-        const int Ls = shifter_.latency();
+        ExternalVoice* ext = ext_.load(std::memory_order_acquire);
+        if (ext) {
+            // Skip full PSOLA + 2048-pt FFT synthesis while an external (AI) voice supplies audio;
+            // only keep pitch tracking alive for UI meters and voice calibration.
+            shifter_.processTrackOnly(buf_.data(), len);
+            ext->process(buf_.data(), wet_.data(), len);
+        } else {
+            shifter_.process(buf_.data(), wet_.data(), len);
+        }
+        const int Ls = ext ? clampv(ext->latencySamples(), 0, kMaxExternalLatency) : shifter_.latency();
         for (int i = 0; i < len; ++i) dry_[(size_t)i] = dryLine_.process(buf_[(size_t)i], Ls);
 
         const float vTarget = shifter_.voiced() ? 1.0f : 0.0f;
@@ -253,17 +278,22 @@ void VoiceEngine::process(const float* in, float* out, int n, const float* sfx) 
         bool nonFinite = false;
         for (int i = 0; i < len; ++i) {
             const float d = dry_[(size_t)i];
-            float v = wet_[(size_t)i] + dryMix_.next() * d;
+            // An AI voice never gets the original voice blended in: it would reach the other side
+            // while the AI is loading or late (the bypass switch below is the user's explicit choice).
+            const float dm = dryMix_.next();
+            float v = wet_[(size_t)i] + (ext ? 0.0f : dm) * d;
             voicedW_ += (vTarget - voicedW_) * vCoef;
-            if (p_.breath > 0.001f) v = breath_.process(v, p_.breath, voicedW_);
-            v = eq_.process(v);
-            if (p_.distOn) { const float e = dist_.process(v); v += p_.distMix * (e - v); }
-            if (p_.ringOn) { const float e = ring_.process(v); v += p_.ringMix * (e - v); }
-            if (p_.crushOn) { const float e = crush_.process(v); v += p_.crushMix * (e - v); }
-            if (p_.bandOn) v = band_.process(v);
-            if (p_.chorusOn) { const float e = chorus_.process(v); v += p_.chorusMix * (e - v); }
-            if (p_.echoOn) v += p_.echoMix * echo_.process(v);
-            if (p_.reverbOn) v += p_.reverbMix * reverb_.process(v);
+            if (!ext) {  // the PSOLA voices' colour; an AI voice is used as delivered
+                if (p_.breath > 0.001f) v = breath_.process(v, p_.breath, voicedW_);
+                v = eq_.process(v);
+                if (p_.distOn) { const float e = dist_.process(v); v += p_.distMix * (e - v); }
+                if (p_.ringOn) { const float e = ring_.process(v); v += p_.ringMix * (e - v); }
+                if (p_.crushOn) { const float e = crush_.process(v); v += p_.crushMix * (e - v); }
+                if (p_.bandOn) v = band_.process(v);
+                if (p_.chorusOn) { const float e = chorus_.process(v); v += p_.chorusMix * (e - v); }
+                if (p_.echoOn) v += p_.echoMix * echo_.process(v);
+                if (p_.reverbOn) v += p_.reverbMix * reverb_.process(v);
+            }
 
             // "Voice off" cross-fades to the original (time-aligned) voice.
             const float b = bypass_.next();
@@ -290,33 +320,40 @@ void VoiceEngine::process(const float* in, float* out, int n, const float* sfx) 
             y[i] = o;
             outPeak = std::max(outPeak, std::fabs(o));
         }
-        if (nonFinite) {
+        if (nonFinite || nonFiniteIn) {
             // A NaN/Inf would otherwise stay in the filter states forever: silence this chunk
-            // and start the chain afresh (no allocation; the denoiser is left alone).
-            std::fill(y, y + len, 0.0f);
-            outPeak = 0.0f;
+            // and start the chain afresh (no allocation; input was sanitized before RNNoise).
+            if (nonFinite) {
+                std::fill(y, y + len, 0.0f);
+                outPeak = 0.0f;
+            }
             resetAfterNonFinite();
         }
 
-        m_.inPeakDb = gainToDb(inPeak);
-        m_.outPeakDb = gainToDb(outPeak);
+        maxInPeak = std::max(maxInPeak, inPeak);
+        maxOutPeak = std::max(maxOutPeak, outPeak);
+        m_.inPeakDb = gainToDb(maxInPeak);
+        m_.outPeakDb = gainToDb(maxOutPeak);
         m_.voiced = shifter_.voiced();
         m_.inF0 = m_.voiced ? shifter_.inputF0() : 0.0f;
-        m_.outF0 = m_.voiced ? shifter_.outputF0() : 0.0f;
+        m_.outF0 = m_.voiced && !ext ? shifter_.outputF0() : 0.0f;  // unknown for an external voice
         m_.medianF0 = shifter_.medianF0();
         m_.gainReductionDb = limiter_.gainReductionDb();
         m_.autoLevelDb = gainToDb(autoGain_);
 
         if (calActive_) {
-            if (m_.gateOpen && shifter_.voiced() && shifter_.inputF0() > 0.0f && calF0_.size() < calF0_.capacity()) {
-                calF0_.push_back(shifter_.inputF0());
-                calLvl_.push_back(10.0f * std::log10((float)(blockEnergy / len) + 1e-12f));
+            if (m_.gateOpen && shifter_.voiced() && shifter_.inputF0() > 0.0f) {
+                calVoicedSamples_ += len;
+                if (calF0_.size() < calF0_.capacity()) {
+                    calF0_.push_back(shifter_.inputF0());
+                    calLvl_.push_back(10.0f * std::log10((float)(blockEnergy / len) + 1e-12f));
+                }
             }
-            if ((int)calF0_.size() >= calTarget_) {
+            if (calVoicedSamples_ >= calTargetSamples_ || calF0_.size() >= calF0_.capacity()) {
                 // in place: no allocation on the audio thread
                 std::vector<float>& l = calLvl_;
                 std::sort(l.begin(), l.end());
-                const float lvl = l[l.size() / 2];
+                const float lvl = l.empty() ? -120.0f : l[l.size() / 2];
                 cal_ = robustPitchStats(calF0_);
                 cal_.speechLevelDb = lvl;
                 calActive_ = false;

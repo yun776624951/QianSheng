@@ -1,10 +1,13 @@
 // QS-101 / QS-102: settings and preset files are untrusted input. Nothing in them may crash the
 // app (1.0.1: wrong JSON types threw past main) or poison the audio (1.0.1: 21 of 708 extreme
 // values left the output permanently NaN).
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <limits>
 #include <string>
+#include <thread>
 #include "app/config.h"
 #include "app/platform.h"
 #include "dsp/presets.h"
@@ -136,25 +139,29 @@ std::string readText(const std::string& path) {
     return t;
 }
 
-void removeSettingsFiles() {
-    const std::string path = qs::settingsPath();
-    std::remove(path.c_str());
-    std::remove((path + ".bak").c_str());
-    std::remove((path + ".tmp").c_str());
+void removeSettingsFiles(const std::string& path) {
+    qs::removeFile(path);
+    qs::removeFile(path + ".bak");
+    qs::removeFile(path + ".tmp");
 }
 
 void testSettingsFiles() {
-    const std::string path = qs::settingsPath();
-    removeSettingsFiles();
+    std::string temp = qs::environmentVariable("TEMP");
+    if (temp.empty()) temp = qs::environmentVariable("TMP");
+    if (temp.empty()) temp = ".";
+    const std::string dir = qs::joinPath(temp, "qs_config_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    QS_CHECK(qs::makeDirectory(dir), "create isolated settings test directory");
+    const std::string path = qs::joinPath(dir, "QianSheng.json");
+    removeSettingsFiles(path);
     const char* wrongTypes[] = {R"({"language": 1})", R"({"audio": 5})", R"({"hotkeys":[{"vk":"A","mods":0}]})", R"({"sounds":[{"volume":"loud"}]})",
                                 R"({"calibration": {"f0": "x"}})", R"({"windowW": 1e300})", R"({"favorites":[1,2]})", R"({"params": {"eqLowDb": 1e30}})",
                                 R"({"userPresets": [{"id": 7, "params": {}}, {"name": "dup", "params": {}}, {"name": "dup", "params": {}}]})"};
     for (const char* t : wrongTypes) {
-        removeSettingsFiles();
+        removeSettingsFiles(path);
         qs::writeFileAtomic(path, t);
         qs::AppSettings s;
         try {
-            qs::loadSettings(s);
+            qs::loadSettings(s, path);
             QS_CHECK(s.loadStatus == qs::ConfigLoadStatus::Ok, "%s: status %d, expected Ok (wrong types are not corruption)", t, (int)s.loadStatus);
             QS_CHECK(s.windowW >= 0 && s.windowW <= 20000, "%s: windowW %d", t, s.windowW);
             for (size_t i = 0; i < s.userPresets.size(); ++i)
@@ -166,43 +173,92 @@ void testSettingsFiles() {
     }
 
     // garbage, no backup -> defaults + quarantine
-    removeSettingsFiles();
+    removeSettingsFiles(path);
     qs::writeFileAtomic(path, "{ this is not json");
     {
         qs::AppSettings s;
-        qs::loadSettings(s);
+        qs::loadSettings(s, path);
         QS_CHECK(s.loadStatus == qs::ConfigLoadStatus::ResetCorrupt, "garbage: status %d", (int)s.loadStatus);
         QS_CHECK(!s.quarantinedPath.empty() && qs::fileExists(s.quarantinedPath), "garbage file was not kept aside");
         QS_CHECK(!qs::fileExists(path), "garbage file is still in place");
-        if (!s.quarantinedPath.empty()) std::remove(s.quarantinedPath.c_str());
+        if (!s.quarantinedPath.empty()) qs::removeFile(s.quarantinedPath);
     }
 
     // garbage + a good backup -> restored
-    removeSettingsFiles();
+    removeSettingsFiles(path);
     qs::writeFileAtomic(path + ".bak", R"({"language": "en", "windowW": 1234})");
     qs::writeFileAtomic(path, "\x01\x02 garbage");
     {
         qs::AppSettings s;
-        qs::loadSettings(s);
+        qs::loadSettings(s, path);
         QS_CHECK(s.loadStatus == qs::ConfigLoadStatus::RestoredFromBackup, "backup: status %d", (int)s.loadStatus);
         QS_CHECK(s.language == "en" && s.windowW == 1234, "backup values not used (%s, %d)", s.language.c_str(), s.windowW);
-        if (!s.quarantinedPath.empty()) std::remove(s.quarantinedPath.c_str());
+        if (!s.quarantinedPath.empty()) qs::removeFile(s.quarantinedPath);
     }
 
     // unknown keys survive a save, and the previous file becomes the backup
-    removeSettingsFiles();
-    qs::writeFileAtomic(path, R"({"futureKey": {"x": 123}, "language": "en"})");
+    removeSettingsFiles(path);
+    qs::writeFileAtomic(path, R"({"futureKey": {"x": 123}, "audio": {"futureAudio": true},
+                                  "ai": {"futureAi": 7}, "sounds": [{"futureSlot": "keep"}], "language": "en"})");
     {
         qs::AppSettings s;
-        qs::loadSettings(s);
+        qs::loadSettings(s, path);
         s.windowW = 999;
-        QS_CHECK(qs::saveSettings(s), "save failed");
+        QS_CHECK(qs::saveSettings(s, path), "save failed");
         const std::string text = readText(path);
         QS_CHECK(text.find("futureKey") != std::string::npos, "unknown key was dropped by saveSettings");
+        QS_CHECK(text.find("futureAudio") != std::string::npos && text.find("futureAi") != std::string::npos &&
+                     text.find("futureSlot") != std::string::npos,
+                 "unknown nested fields were dropped by saveSettings: %s", text.c_str());
         QS_CHECK(text.find("999") != std::string::npos, "new value missing");
         QS_CHECK(readText(path + ".bak").find("futureKey") != std::string::npos, "previous file was not kept as .bak");
     }
-    removeSettingsFiles();
+    // A directory at the settings path simulates a destination that cannot be replaced.
+    removeSettingsFiles(path);
+    QS_CHECK(qs::makeDirectory(path), "create unwritable settings destination");
+    {
+        qs::AppSettings s;
+        QS_CHECK(!qs::saveSettings(s, path), "save must fail when the destination is a directory");
+        QS_CHECK(qs::removeDirectoryTree(path), "remove settings destination directory");
+    }
+
+    // An older build must not downgrade a newer file and discard its meaning, including versions
+    // outside the old parser's clamp range.
+    const char* futureVersions[] = {
+        R"({"version": 999, "futureKey": {"x": 123}})",
+        R"({"version": 1000001, "futureKey": {"x": 123}})",
+        R"({"version": 1e300, "futureKey": {"x": 123}})",
+    };
+    for (const char* text : futureVersions) {
+        removeSettingsFiles(path);
+        QS_CHECK(qs::writeFileAtomic(path, text), "write future settings fixture");
+        qs::AppSettings s;
+        QS_CHECK(qs::loadSettings(s, path) && s.configVersion > qs::kConfigVersion,
+                 "future settings version was not loaded read-only: %s", text);
+        QS_CHECK(!qs::saveSettings(s, path), "older build must refuse to overwrite a newer settings version: %s", text);
+        QS_CHECK(readText(path) == text, "newer settings file was changed: %s", readText(path).c_str());
+    }
+    const char* unreadable = R"({"version": 999, "futureKey":)";
+    removeSettingsFiles(path);
+    QS_CHECK(qs::writeFileAtomic(path, unreadable), "write unparseable settings fixture");
+    {
+        qs::AppSettings s;
+        QS_CHECK(!qs::saveSettings(s, path), "save must fail closed when an existing settings file cannot be parsed");
+        QS_CHECK(readText(path) == unreadable, "unparseable settings file was overwritten");
+    }
+    removeSettingsFiles(path);
+    QS_CHECK(qs::writeFileAtomic(path, unreadable), "write recoverable settings fixture");
+    {
+        qs::AppSettings s;
+        QS_CHECK(!qs::loadSettings(s, path) && s.loadStatus == qs::ConfigLoadStatus::ResetCorrupt,
+                 "corrupt settings did not reset to defaults");
+        QS_CHECK(!s.quarantinedPath.empty() && readText(s.quarantinedPath) == unreadable,
+                 "corrupt settings were not preserved for inspection");
+        QS_CHECK(qs::saveSettings(s, path), "save after corrupt recovery should create a valid settings file");
+        QS_CHECK(readText(s.quarantinedPath) == unreadable, "save after recovery modified the quarantined file");
+    }
+    removeSettingsFiles(path);
+    QS_CHECK(qs::removeDirectoryTree(dir), "remove isolated settings test directory");
 }
 
 void testUniqueIds() {
@@ -214,14 +270,74 @@ void testUniqueIds() {
     QS_CHECK(qs::makeUniquePresetId(ups, "m2f_natural") == "m2f_natural_2", "built-in id not avoided");
 }
 
+void testDenoiseNaNRecovery() {
+    qs::VoiceEngine e;
+    e.prepare(480, false, true);
+    qs::VoiceParams p = qstest::neutralParams();
+    p.denoise = true;
+    p.denoiseMix = 1.0f;
+    e.setParams(p);
+
+    std::vector<float> bad(480, 0.0f), out(480, 0.0f);
+    bad[10] = std::numeric_limits<float>::quiet_NaN();
+    bad[20] = std::numeric_limits<float>::infinity();
+    e.process(bad.data(), out.data(), 480);
+    for (float v : out) QS_CHECK(std::isfinite(v), "non-finite output with denoise=true on NaN input");
+
+    // Subsequent clean voiced signal must recover (RNNoise must not be permanently poisoned).
+    const qstest::Signal sig = qstest::makeVoice(140.0f, 1.5, 9);
+    float peak = 0.0f;
+    for (size_t off = 0; off + 480 <= sig.x.size(); off += 480) {
+        e.process(&sig.x[off], out.data(), 480);
+        for (float v : out) {
+            QS_CHECK(std::isfinite(v), "non-finite output during denoise recovery");
+            peak = std::max(peak, std::fabs(v));
+        }
+    }
+    QS_CHECK(peak > 0.02f, "denoiser stayed silenced after NaN input (peak %.5f)", peak);
+}
+
+void testSaveLockCrossThreadRelease() {
+    std::string temp = qs::environmentVariable("TEMP");
+    if (temp.empty()) temp = qs::environmentVariable("TMP");
+    if (temp.empty()) temp = ".";
+    const std::string dir = qs::joinPath(temp, "qs_savelock_test_" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    QS_CHECK(qs::makeDirectory(dir), "create save-lock test directory");
+    const std::string path = qs::joinPath(dir, "QianSheng.json");
+    qs::AppSettings s;
+    bool ok1 = false, ok2 = false;
+    std::thread th1([&] { ok1 = qs::saveSettings(s, path); });
+    th1.join();
+    // Keep th2 alive briefly after saving; without ReleaseMutex the next thread stalls 5 s.
+    std::atomic<bool> doneSave{false};
+    std::atomic<bool> allowExit{false};
+    std::thread th2([&] {
+        ok2 = qs::saveSettings(s, path);
+        doneSave.store(true);
+        while (!allowExit.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    });
+    while (!doneSave.load()) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const auto tBefore3 = std::chrono::steady_clock::now();
+    const bool ok3 = qs::saveSettings(s, path);
+    const double waitMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tBefore3).count();
+    allowExit.store(true);
+    th2.join();
+    QS_CHECK(ok1 && ok2 && ok3, "cross-thread saveSettings failed (%d/%d/%d)", (int)ok1, (int)ok2, (int)ok3);
+    QS_CHECK(waitMs < 1500.0, "saveSettings stalled %.1f ms (mutex leak?)", waitMs);
+    removeSettingsFiles(path);
+    QS_CHECK(qs::removeDirectoryTree(dir), "remove save-lock test directory");
+}
+
 }  // namespace
 
 int main() {
     testPresetsSurviveSanitize();
     testExtremeParameters();
     testNaNGuard();
+    testDenoiseNaNRecovery();
     testPresetJson();
     testSettingsFiles();
+    testSaveLockCrossThreadRelease();
     testUniqueIds();
     return qsTestResult();
 }

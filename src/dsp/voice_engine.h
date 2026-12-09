@@ -2,11 +2,13 @@
 //   input gain -> high-pass -> RNNoise -> gate -> PSOLA voice shifter (+ dry blend)
 //   -> breath -> EQ -> effects -> compressor -> auto level -> (+ soundboard) -> limiter
 #pragma once
+#include <atomic>
 #include <vector>
 #include "biquad.h"
 #include "common.h"
 #include "denoise.h"
 #include "effects.h"
+#include "external_voice.h"
 #include "params.h"
 #include "voice_shifter.h"
 
@@ -51,6 +53,15 @@ public:
     // in/out may alias. sfx (optional) is mixed after the voice chain, before the limiter.
     void process(const float* in, float* out, int n, const float* sfx = nullptr);
 
+    // Attach/detach an external voice (the AI worker); any thread, takes effect at the next chunk.
+    // While attached, breath/EQ/effects are skipped (they are tuned for the PSOLA voices), the
+    // "blend original" amount is ignored (privacy: the original voice must not leak while the AI
+    // is loading or late), outF0 reads 0, and the PSOLA shifter keeps running only for the pitch
+    // meters and the voice measurement. The object must outlive its attachment.
+    void setExternalVoice(ExternalVoice* v) { ext_.store(v, std::memory_order_release); }
+    bool externalVoice() const { return ext_.load(std::memory_order_acquire) != nullptr; }
+    static constexpr int kMaxExternalLatency = 96000;  // 2 s: dry-path alignment limit
+
     int latencySamples() const;
     float latencyMs() const { return (float)latencySamples() * 1000.0f / kFs; }
     bool lowLatency() const { return lowLatency_; }
@@ -74,7 +85,9 @@ private:
     float userF0_ = 0.0f;
 
     Biquad hp1_, hp2_;
+    DcBlocker dc_;
     float hpHz_ = -1.0f;
+    bool wasChorusOn_ = false, wasEchoOn_ = false, wasReverbOn_ = false;
     Denoiser den_;
     NoiseGate gate_;
     VoiceShifter shifter_;
@@ -92,6 +105,7 @@ private:
     Limiter limiter_;
 
     std::vector<float> buf_, wet_, dry_;
+    std::atomic<ExternalVoice*> ext_{nullptr};
     SmoothedValue inGain_, outGain_, bypass_, dryMix_;
     float voicedW_ = 0.0f;
     // auto level
@@ -102,7 +116,8 @@ private:
 
     // calibration
     bool calActive_ = false;
-    int calTarget_ = 0;
+    int calTargetSamples_ = 0;
+    int calVoicedSamples_ = 0;
     std::vector<float> calF0_, calLvl_;
     CalibrationResult cal_;
 };
